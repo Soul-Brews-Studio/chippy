@@ -48,8 +48,22 @@ extension AppModel {
 struct StatusView: View {
     @ObservedObject var model: AppModel
     @State private var showSettings = false
+    @State private var contentHeight: CGFloat = 0
+
+    /// The panel never grows past the screen: taller content (Settings open, a small display) scrolls
+    /// instead of running off the bottom where nothing can be reached.
+    private var maxHeight: CGFloat { (NSScreen.main?.visibleFrame.height ?? 800) - 16 }
 
     var body: some View {
+        ScrollView(.vertical) {
+            content.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+        }
+        .frame(width: 360, height: contentHeight > 0 ? min(contentHeight, maxHeight) : nil)
+        .background(LinearGradient(colors: [Color(red: 0.09, green: 0.11, blue: 0.16), Color(red: 0.06, green: 0.07, blue: 0.10)],
+                                   startPoint: .top, endPoint: .bottom))
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
             hero
@@ -71,8 +85,6 @@ struct StatusView: View {
         }
         .padding(16)
         .frame(width: 360)
-        .background(LinearGradient(colors: [Color(red: 0.09, green: 0.11, blue: 0.16), Color(red: 0.06, green: 0.07, blue: 0.10)],
-                                   startPoint: .top, endPoint: .bottom))
     }
 
     private var header: some View {
