@@ -25,6 +25,7 @@ final class SaiyanPopup {
                 try? await Task.sleep(for: .seconds(1.2))
                 guard !Task.isCancelled else { return }
                 self?.panel?.orderOut(nil)
+                self?.state.visible = false
             }
         }
     }
@@ -33,6 +34,7 @@ final class SaiyanPopup {
         let panel = self.panel ?? make()
         self.panel = panel
         place(panel)
+        state.visible = true
         panel.orderFrontRegardless()
     }
 
@@ -60,6 +62,9 @@ final class SaiyanPopup {
 @MainActor
 final class PopupState: ObservableObject {
     @Published var on = false
+    /// The panel is on screen. orderOut only hides the window — its view stays alive, so the
+    /// mascot must stop drawing too, or it renders 30 fps into a hidden window forever.
+    @Published var visible = false
     @Published var util: Double?
     @Published var gbs: Double?
     @Published var tps: Double = 0
@@ -80,7 +85,7 @@ private struct PopupView: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            Mascot(mood: .busy, size: 84, animating: true, superSaiyan: state.on)
+            Mascot(mood: .busy, size: 84, animating: state.visible, superSaiyan: state.on)
                 .frame(width: 150, height: 150)
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 readout(state.util.map { String(format: "%.0f", $0) } ?? "–", "%")
