@@ -24,8 +24,12 @@ final class SaiyanPopup {
             hideTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(1.2))
                 guard !Task.isCancelled else { return }
-                self?.panel?.orderOut(nil)
+                // pause the mascot while the panel is still on screen: an ordered-out window gets
+                // no more display passes, so a pause published after orderOut never lands
                 self?.state.visible = false
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                self?.panel?.orderOut(nil)
             }
         }
     }
