@@ -79,9 +79,11 @@ final class HelpersTests: XCTestCase {
         \(more)
         for last; do :; done
         # as a real one: when ssh ends, the far end is not killed, its input ends
-        in="\(folder.path)/in.$$"; mkfifo "$in"; trap 'kill $c 2>/dev/null' TERM
-        cat <&0 > "$in" & c=$!
-        (trap '' TERM; HOME="\(folder.path)/home" exec /bin/sh -c "$last" < "$in") & far=$!    # another Mac: a signal here does not reach it
+        in="\(folder.path)/in.$$"; mkfifo "$in"; trap 'gone=1; kill $c 2>/dev/null' TERM
+        exec 3<> "$in"    # held until both ends are open: else a signal in between leaves the far end waiting for a writer for ever
+        (exec 3>&- > "$in"; : > "$in.w"; exec cat) <&0 & c=$!
+        (trap '' TERM; exec 3>&- < "$in"; : > "$in.r"; HOME="\(folder.path)/home" exec /bin/sh -c "$last") & far=$!    # another Mac: a signal here does not reach it
+        until { [ -e "$in.w" ] || [ -n "$gone" ]; } && [ -e "$in.r" ]; do sleep 0.01; done; exec 3>&-
         case "$*" in *" -R "*) echo "\(back)" >&2;; esac
         wait $far; code=$?; if [ $code -gt 128 ]; then wait $far; code=$?; fi
         kill $c 2>/dev/null; exit $code
