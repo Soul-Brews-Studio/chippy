@@ -72,17 +72,17 @@ final class HelpersTests: XCTestCase {
     }
 
     /// Everything but the network: a pretend ssh runs the command here, in a pretend home, and names a port for the way back.
-    private func pretendSsh(_ more: String = "") throws {
+    private func pretendSsh(_ more: String = "", back: String = "Allocated port 40404 for remote forward to 127.0.0.1:7") throws {
         let ssh = try write("ssh", """
         #!/bin/sh
         echo "$*" >> "\(folder.path)/calls"
         \(more)
-        case "$*" in *" -R "*) echo "Allocated port 40404 for remote forward to 127.0.0.1:7" >&2;; esac
         for last; do :; done
         # as a real one: when ssh ends, the far end is not killed, its input ends
         in="\(folder.path)/in.$$"; mkfifo "$in"; trap 'kill $c 2>/dev/null' TERM
         cat <&0 > "$in" & c=$!
         (trap '' TERM; HOME="\(folder.path)/home" exec /bin/sh -c "$last" < "$in") & far=$!    # another Mac: a signal here does not reach it
+        case "$*" in *" -R "*) echo "\(back)" >&2;; esac
         wait $far; code=$?; if [ $code -gt 128 ]; then wait $far; code=$?; fi
         kill $c 2>/dev/null; exit $code
         """, mode: 0o755)
@@ -132,6 +132,11 @@ final class HelpersTests: XCTestCase {
         try await until("the end of the program over there") { read("home/over") != nil }
         XCTAssertFalse(pool.admits(token: invite.1, name: "reef"))
         XCTAssertEqual(helpers.list.first?.state, .off)
+        // no line takes the key agent or the screen along, and only the one that needs a way back opens one
+        for call in read("calls")!.split(separator: "\n") where call.contains("BatchMode") {
+            XCTAssertTrue(call.hasPrefix("-a -x "), String(call.prefix(60)))
+            XCTAssertNotEqual(call.contains(" -R "), call.contains("ClearAllForwardings=yes"))
+        }
         // the second time nothing is copied
         let calls = { [self] in read("calls")!.components(separatedBy: "-T -o BatchMode").count }
         let before = calls()
@@ -144,6 +149,32 @@ final class HelpersTests: XCTestCase {
         try await until("the end of the program over there") { read("home/over") != nil }
         helpers.forget("reef")
         XCTAssertTrue(Helpers(file: file).list.isEmpty)
+    }
+
+    /// What the ssh config has for that Mac besides, and what of it does not work right now, is none of this line's business.
+    func testForwardsOfTheSshConfigDoNotEndTheLine() async throws {
+        try pretendSsh(#"case "$*" in *" -R "*) printf 'bind [127.0.0.1]:8080: Address already in use\nCould not request local forwarding.\nWarning: remote port forwarding failed for listen port 8080\nAllocated port 50505 for remote forward to 127.0.0.1:9\n' >&2;; esac"#)
+        let (program, model) = try kit()
+        let helpers = Helpers(file: folder.appendingPathComponent("helpers.json"))
+        helpers.add(Helper(name: "reef", ssh: "me@reef"))
+        helpers.open(pool: WorkerPool(engine: PretendEngine(), file: folder.appendingPathComponent("workers.json")), door: 7, program: program, model: model)
+        try await until("helping") { helpers.list.first?.state == .helping }
+        try await until("the invite") { read("home/invite") != nil }
+        XCTAssertTrue(read("home/invite")!.hasPrefix("anejoin://127.0.0.1:40404/"))
+        helpers.endAll()
+        try await until("the end of the program over there") { read("home/over") != nil }
+    }
+
+    func testAMacWhoseSshAllowsNoWayBack() async throws {
+        try pretendSsh(back: "Warning: remote port forwarding failed for listen port 0")
+        let (program, model) = try kit()
+        let helpers = Helpers(file: folder.appendingPathComponent("helpers.json"))
+        helpers.add(Helper(name: "reef", ssh: "me@reef"))
+        helpers.open(pool: WorkerPool(engine: PretendEngine(), file: folder.appendingPathComponent("workers.json")), door: 7, program: program, model: model)
+        try await until("the reason") { helpers.list.first?.state == .failed("its ssh allows no forwarding") }
+        try await until("the end of the program over there") { read("home/over") != nil }       // it does not wait for an invite that cannot come
+        XCTAssertEqual(read("home/invite"), "\n")
+        helpers.endAll()
     }
 
     func testAMacThatDoesNotLetUsIn() async throws {

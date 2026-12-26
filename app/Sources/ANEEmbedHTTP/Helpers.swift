@@ -47,7 +47,7 @@ public final class HelperLine: @unchecked Sendable {
     private let pool: WorkerPool, door: UInt16, program: URL, model: URL
     private let told: @Sendable (HelperState) -> Void
     private let lock = NSLock()
-    private var process: Process?, task: Task<Void, Never>?, key: String?, ended = false, worked: Bool
+    private var process: Process?, task: Task<Void, Never>?, key: String?, ended = false, refused = false, worked: Bool
     /// What runs as ssh; a test puts something else here.
     nonisolated(unsafe) static var sshProgram = "/usr/bin/ssh"
 
@@ -126,15 +126,19 @@ public final class HelperLine: @unchecked Sendable {
     private func help(model: String) async throws {
         say(.preparing)
         let key = pool.admit(helper.name)
-        lock.withLock { self.key = key }
+        lock.withLock { self.key = key; refused = false }
         defer { pool.dismiss(helper.name, key: key) }
         let input = Pipe()
         let errors = Tail()
-        // the other end tells which port it took; only then the invite can be written
-        let code = try await ssh(["-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:0:127.0.0.1:\(door)"],
+        // the other end tells which port it took; only then the invite can be written. The ssh config may have forwards of its own for that
+        // Mac, and one whose port is taken must not end this line: so ssh goes on, and only the way back (listen port 0) counts here
+        let code = try await ssh(["-o", "ExitOnForwardFailure=no", "-R", "127.0.0.1:0:127.0.0.1:\(door)"],
                                  "exec \"$HOME/ane-volunteer/ane-embed\" join - --name \(WorkerPool.clean(helper.name)) --workers 1 --assets \"$HOME/\(model)\"", input: input) { [weak self] line in
-            guard let self else { return }
-            if let port = line.firstMatch(of: #/Allocated port (\d+) for remote forward/#)?.1 {
+            guard let self, !self.lock.withLock({ self.refused }) else { return }
+            if line.contains("remote port forwarding failed for listen port 0") {
+                self.lock.withLock { () -> Process? in self.refused = true; return self.process }?.terminate()       // the program there would wait for ever
+            } else if let m = line.firstMatch(of: #/Allocated port (\d+) for remote forward to 127\.0\.0\.1:(\d+)/#), m.2 == "\(self.door)" {
+                let port = m.1
                 Self.quiet(input.fileHandleForWriting)
                 try? input.fileHandleForWriting.write(contentsOf: Data("anejoin://127.0.0.1:\(port)/\(key)\n".utf8))
             } else if line.hasPrefix("joined ") || line.contains("  part ") {
@@ -146,7 +150,7 @@ public final class HelperLine: @unchecked Sendable {
         }
         try? input.fileHandleForWriting.close()
         if over { throw CancellationError() }
-        throw LineError.of(code: code, errors.last)
+        throw LineError.of(code: code, lock.withLock { refused } ? "remote port forwarding failed" : errors.last)
     }
 
     // MARK: ssh
@@ -169,18 +173,19 @@ public final class HelperLine: @unchecked Sendable {
                 try? input.fileHandleForWriting.close()
             }
         } else { try? input.fileHandleForWriting.close() }
-        let code = try await ssh([], "exec /bin/sh -c '\(command.replacingOccurrences(of: "'", with: "'\\''"))'", input: input) { all.add($0) }
+        let code = try await ssh(["-o", "ClearAllForwardings=yes"], "exec /bin/sh -c '\(command.replacingOccurrences(of: "'", with: "'\\''"))'", input: input) { all.add($0) }
         if source.isRunning { source.terminate() }
         if over { throw CancellationError() }
         guard code == 0 else { throw LineError.of(code: code, all.last) }
         return all.text
     }
 
-    /// One ssh, its lines as they come (both outputs), its exit code. It never asks anything: there is nobody to answer.
+    /// One ssh, its lines as they come (both outputs), its exit code. It never asks anything: there is nobody to answer. And it takes neither
+    /// the key agent nor the screen of this Mac along (-a -x), whatever the ssh config says: the line is open for as long as this app runs.
     private func ssh(_ options: [String], _ command: String, input: Pipe, line: @escaping @Sendable (String) -> Void) async throws -> Int32 {
         let p = Process(), out = Pipe(), cut = Cutter(line)
         p.executableURL = URL(fileURLWithPath: Self.sshProgram)
-        p.arguments = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=INFO", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "RemoteCommand=none"] + options + ["--", helper.ssh, command]
+        p.arguments = ["-a", "-x", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=INFO", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "RemoteCommand=none"] + options + ["--", helper.ssh, command]
         (p.standardInput, p.standardOutput, p.standardError) = (input, out, out)
         return try await withCheckedThrowingContinuation { c in
             let done = Once(c), end = DispatchGroup()
