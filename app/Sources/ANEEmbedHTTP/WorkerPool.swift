@@ -214,7 +214,10 @@ public final class WorkerPool {
         for m in some {
             Task {
                 let (theirs, answered): (String?, Bool)
-                do { (theirs, answered) = (try await Self.identity(of: URL(string: m.info.id)!), true) } catch { (theirs, answered) = (nil, false) }
+                do {
+                    guard let url = URL(string: m.info.url ?? "") else { throw URLError(.badURL) }       // somebody may write in workers.json
+                    (theirs, answered) = (try await Self.identity(of: url), true)
+                } catch { (theirs, answered) = (nil, false) }
                 lock.withLock {
                     m.up = theirs == engine.identity
                     m.info.lastError = m.up ? nil : answered ? "it makes other vectors by now" : "it does not answer"

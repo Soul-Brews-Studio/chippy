@@ -203,6 +203,16 @@ final class PoolTests: XCTestCase {
         }
     }
 
+    /// workers.json is a file that people write in too: a row that is no address is away, and nothing ends because of it.
+    func testARowThatIsNoAddress() async throws {
+        let file = folder.appendingPathComponent("by-hand.json")
+        try JSONEncoder().encode([WorkerPool.Info(id: "harbor", url: "", weight: 100)]).write(to: file)
+        let pool = WorkerPool(engine: engine, file: file)
+        check(try await pool.embed(texts, hop: false), texts)
+        for _ in 0..<200 where pool.list().last?.lastError == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(pool.list().last?.lastError, "it does not answer")
+    }
+
     func testPausedHereIsRemembered() throws {
         try pool.setWeight(id: "local", 0)
         XCTAssertEqual(WorkerPool(engine: engine, file: folder.appendingPathComponent("workers.json")).list().map(\.weight), [0])
