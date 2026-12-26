@@ -68,12 +68,14 @@ public final class Stats {
         }
     }
 
+    /// The speed is the mean over the last `seconds`, or over two of the last calls when those take longer: they count when they end, and
+    /// a shorter look would see now nothing, now all of one. Never over more than 10 s.
     public func snapshot(window seconds: TimeInterval = 10) -> Snapshot {
         lock.withLock {
-            let cutoff = Date().addingTimeInterval(-seconds)
-            window.removeAll { $0.0 < cutoff }
+            let now = Date(), slowest = log.suffix(3).map(\.milliseconds).max() ?? 0, span = min(10, max(seconds, slowest / 500))
+            window.removeAll { now.timeIntervalSince($0.0) > 10 }
             var s = totals
-            s.textsPerSecond = Double(window.reduce(0) { $0 + $1.1 }) / seconds
+            s.textsPerSecond = Double(window.reduce(0) { now.timeIntervalSince($1.0) <= span ? $0 + $1.1 : $0 }) / span
             s.lastRequests = log.reversed()
             return s
         }

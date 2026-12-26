@@ -45,13 +45,13 @@ enum Snapshot {
             ("ready", model(ready)),
             ("alone", model([idle])),
             ("joining", model([reef, tide, mac("lagoon", .helper, .joining("sending the model", 0.43))])),
-            ("trouble", model([idle, mac("tide", .helper, .away("it does not answer"), texts: 27_904), mac("lagoon", .helper, .failed("it did not let this Mac sign in. Try ssh in Terminal first"))])),
-            ("paused", model([idle, mac("tide", .helper, .paused, texts: 27_904), mac("lagoon", .guest, .ready, texts: 14_434)])),
+            ("trouble", model([idle, mac("tide", .helper, .away("it does not answer"), texts: 27_904), mac("lagoon", .helper, .failed("it knows no key of this Mac. Once in Terminal: ssh-copy-id me@lagoon.example"))])),
+            ("paused", model([mac("reef", .this, .paused, texts: 86_112), mac("tide", .helper, .paused, texts: 27_904), mac("lagoon", .guest, .away("it has not asked for work for 3 min"), texts: 14_434)])),
             ("open", model(ready) { $0.opened = "tide" }),
             ("add", model([idle, mac("tide", .helper, .ready, texts: 27_904)]) { ($0.asking, $0.nearby) = (true, [("harbor", "harbor"), ("lagoon", "me@lagoon.example"), ("shell", "shell")]) }),
             ("asleep", model([mac("reef", .this, .paused), mac("tide", .helper, .paused)], phase: .stopped)),
             ("waking", model([mac("reef", .this, .joining("waking up", nil))], phase: .loading)),
-            ("failed", model([mac("reef", .this, .failed(""))], phase: .failed("Port 11435 is used by another program."))),
+            ("failed", model([mac("reef", .this, .failed(""))], phase: .failed("Port 11435 is used by another program. Quit that one, or choose another port in Settings"))),
             ("settings", model([idle]) { ($0.showSettings, $0.joinCommand) = (true, "curl …") }),
         ]
     }

@@ -195,12 +195,12 @@ public final class EmbedServer {
             if let only, !only.contains(where: request.path.hasPrefix) {
                 throw HTTPError(403, "this address is for volunteers: \(only.joined(separator: ", "))")
             }
-            if request.path.hasPrefix("/join"), request.path != "/api/join" {
+            if request.path.hasPrefix("/join") {
                 try serveKit(connection, request)
                 return
             }
-            if request.path == "/api/workers", request.method != "GET", !Self.isLoopback(connection) {
-                throw HTTPError(403, "workers can only be changed from this Mac")
+            if request.path == "/api/workers", request.method != "GET", !Self.isLoopback(connection) || request.isFromAPage {
+                throw HTTPError(403, "workers can only be changed from this Mac, and not by a web page")
             }
             switch (request.method, request.path) {
             case ("GET", "/api/workers"):
@@ -210,7 +210,8 @@ public final class EmbedServer {
                     throw HTTPError(400, "body must be {\"url\": ..., \"weight\": ...}")
                 }
                 let weight = (object["weight"] as? NSNumber)?.doubleValue ?? 100
-                if let url = object["url"] as? String {
+                if let url = object["url"] as? String {          // it gets texts from now on: only the account that Chippy runs in may say so
+                    guard object["token"] as? String == pool.joinToken else { throw HTTPError(401, "to add a url, send with it the \"token\" from \(pool.joinFile.path)") }
                     send(connection, status: 200, body: try JSONEncoder().encode(try await pool.add(url: url, weight: weight)))
                 } else if let id = object["id"] as? String {     // weight 0 pauses it
                     try pool.setWeight(id: id, weight)
@@ -252,16 +253,6 @@ public final class EmbedServer {
                 let solo = body.pool == "solo" || request.headers["x-ane-embed-pool"] == "solo"
                 let vectors = try await pool.embed(body.texts, hop: solo || request.headers[WorkerPool.hopHeader.lowercased()] != nil)
                 send(connection, status: 200, body: encodeEmbedResponse(model: tag, vectors: vectors))
-            case ("GET", "/api/join"):
-                // how another Mac joins this pool (BOINC style: it pulls work). Only shown on this Mac.
-                guard Self.isLoopback(connection) else { throw HTTPError(403, "the join token is only shown on this Mac") }
-                let reach = joinHosts.first ?? (host == "127.0.0.1" ? "<this Mac's tailscale name>" : host)
-                let invite = "anejoin://\(reach):\(port)/\(pool.joinToken)"
-                send(connection, status: 200, body: try JSONSerialization.data(withJSONObject: [
-                    "token": pool.joinToken, "invite": invite, "command": joinCommand ?? "ane-embed join \(invite)",
-                    "commands": joinHosts.map { "curl -fsS 'http://\($0):\(port)/join.sh?t=\(pool.joinToken)' | NAME=$(scutil --get LocalHostName) SERVICE=1 zsh" },
-                    "listening": ([host] + joinHosts).map { "\($0):\(port)" },
-                    "note": joinCommand == nil ? "loopback only: no tailscale address found, other Macs cannot reach this pool" : "any Mac on the tailnet joins with the command"]))
             case ("POST", "/api/work/claim"):
                 guard let o = try JSONSerialization.jsonObject(with: request.body) as? [String: Any], pool.admits(token: o["token"] as? String, name: o["worker"] as? String) else {
                     throw HTTPError(401, "wrong or missing join token")

@@ -23,8 +23,8 @@ extension Engine: PoolEngine {
 /// Work stealing: a cluster request is cut into chunks of `chunkSize` texts in one shared queue,
 /// and every worker (local pumps, remote pumps, volunteers claiming) takes the next chunk when it is
 /// free, so a faster Mac simply does more. A chunk that fails or times out goes back to the front of
-/// the queue (at most `maxTries` times). Weight only says whether a worker takes part (> 0). A remote is
-/// only accepted when its /health names the same vector_space_identity as the local
+/// the queue; after `maxTries` this Mac does it. Weight only says whether a worker takes part (> 0). A remote
+/// gets texts only while its /health names the same vector_space_identity as the local
 /// engine, so vectors from different models can never be mixed.
 ///
 /// Weight 0 pauses a worker. When everybody is paused or gone, this Mac does the work all the same: a request never waits for nobody.
@@ -49,8 +49,11 @@ public final class WorkerPool {
         var held: [String: PullJob] = [:]
         var lastSeen = Date.distantPast
         var badResults = 0
+        /// A remote: it answered and makes the same vectors, and has not failed since. When it was asked last.
+        var up = false, asked = Date.distantPast
         init(_ info: Info) { self.info = info }
         var isPull: Bool { info.url?.hasPrefix("pull:") ?? false }
+        var isRemote: Bool { info.url != nil && !isPull }
     }
 
     /// One chunk of a request; whoever finishes it (or gives up on it) resumes the continuation.
@@ -66,7 +69,9 @@ public final class WorkerPool {
     static let pullAlive: TimeInterval = 30
     /// A chunk a volunteer has not answered in this long goes back to the queue.
     static let pullTimeout: TimeInterval = 60
-    /// Texts per chunk of a cluster request, and how often one chunk may fail before the request does.
+    /// A remote is asked again after this long who it is, while there is work or somebody looks.
+    static let askAgain: TimeInterval = 15
+    /// Texts per chunk of a cluster request, and how often one chunk may fail before this Mac does it.
     public static var chunkSize = 32
     static let maxTries = 3
     /// Most chunks this Mac's engine takes in one go (8 x 32 = 256 texts, about one full request).
@@ -78,6 +83,8 @@ public final class WorkerPool {
     let file: URL
     /// The secret a volunteer shows to claim work (join.json beside workers.json, made once).
     public let joinToken: String
+    var joinFile: URL { Self.joinFile(file) }
+    private static func joinFile(_ file: URL) -> URL { file.deletingLastPathComponent().appendingPathComponent("join.json") }
     /// Macs that somebody here asked to help, over ssh: each has a key of its own, which ends with its line.
     private var keys: [String: String] = [:]
     /// Volunteers that somebody took out. Without this they were back with their next claim, a moment later.
@@ -94,7 +101,7 @@ public final class WorkerPool {
         members = [Member(Info(id: "local", url: nil, weight: local.weight))] +
                   saved.filter { $0.id != "local" && !($0.url ?? "").hasPrefix("pull:") }
                        .map { Member(Info(id: $0.id, url: $0.url, weight: $0.weight)) }
-        let joinFile = file.deletingLastPathComponent().appendingPathComponent("join.json")
+        let joinFile = Self.joinFile(file)
         if let data = try? Data(contentsOf: joinFile), let saved = try? JSONDecoder().decode([String: String].self, from: data),
            let token = saved["token"], !token.isEmpty {
             joinToken = token
@@ -127,10 +134,10 @@ public final class WorkerPool {
         }
     }
 
-    public var hasRemotes: Bool { lock.withLock { members.count > 1 } }
-
-    /// Takes part now: not paused, and a volunteer has asked for work lately. Call with the lock held.
-    private func active(_ m: Member, _ now: Date) -> Bool { m.info.weight > 0 && (!m.isPull || now.timeIntervalSince(m.lastSeen) < Self.pullAlive) }
+    /// Takes part now: not paused, and there. A volunteer has asked for work lately, a remote has answered. Call with the lock held.
+    private func active(_ m: Member, _ now: Date) -> Bool {
+        m.info.weight > 0 && (m.isPull ? now.timeIntervalSince(m.lastSeen) < Self.pullAlive : m.up || !m.isRemote)
+    }
     /// This Mac works when it is not paused, and also when nobody else is there. Call with the lock held.
     private func localWorks(_ now: Date) -> Bool { members[0].info.weight > 0 || !members.dropFirst().contains { active($0, now) } }
 
@@ -155,7 +162,7 @@ public final class WorkerPool {
             defer { m.held = [:] }
             return Array(m.held.values)
         }
-        for job in held { requeue(job, HTTPError(502, "\(id) has left")) }
+        held.forEach(requeue)
         startPumps()
     }
 
@@ -172,26 +179,52 @@ public final class WorkerPool {
         guard let url = URL(string: raw.hasSuffix("/") ? String(raw.dropLast()) : raw),
               url.scheme == "http" || url.scheme == "https", url.host != nil else { throw HTTPError(400, "url must be http(s)://host:port") }
         guard weight > 0 else { throw HTTPError(400, "weight must be > 0") }
-        var request = URLRequest(url: url.appendingPathComponent("health"))
-        request.timeoutInterval = 5
-        let data: Data
-        do { (data, _) = try await URLSession.shared.data(for: request) } catch {
-            throw HTTPError(502, "\(url.absoluteString) did not answer /health: \(error.localizedDescription)")
-        }
-        let theirs = Self.findIdentity(in: try? JSONSerialization.jsonObject(with: data))
+        let theirs: String?
+        do { theirs = try await Self.identity(of: url) } catch { throw HTTPError(502, "\(url.absoluteString) did not answer /health: \(error.localizedDescription)") }
         let ours = engine.identity
         guard theirs == ours else {
             throw HTTPError(409, "refused: \(url.absoluteString) serves \(theirs ?? "an unknown vector space"), this pool serves \(ours)")
         }
         let id = url.absoluteString
         let info: Info = lock.withLock {
-            if let m = members.first(where: { $0.info.id == id }) { m.info.weight = weight; return m.info }
-            let m = Member(Info(id: id, url: id, weight: weight))
-            members.append(m)
+            let m = members.first { $0.info.id == id } ?? Member(Info(id: id, url: id, weight: weight))
+            if !members.contains(where: { $0 === m }) { members.append(m) }
+            (m.info.weight, m.info.lastError, m.up, m.asked) = (weight, nil, true, Date())
             return m.info
         }
         save()
         return info
+    }
+
+    private static func identity(of url: URL) async throws -> String? {
+        var request = URLRequest(url: url.appendingPathComponent("health"))
+        request.timeoutInterval = 5
+        let (data, _) = try await URLSession.shared.data(for: request)
+        return findIdentity(in: try? JSONSerialization.jsonObject(with: data))
+    }
+
+    /// Asks the remotes who they are, each once in a while. One that is switched off, or makes other vectors by now, gets no texts until it
+    /// answers right.
+    public func askRemotes() {
+        let some = lock.withLock { () -> [Member] in
+            let now = Date(), some = members.filter { $0.isRemote && $0.info.weight > 0 && now.timeIntervalSince($0.asked) > Self.askAgain }
+            some.forEach { $0.asked = now }
+            return some
+        }
+        for m in some {
+            Task {
+                let (theirs, answered): (String?, Bool)
+                do {
+                    guard let url = URL(string: m.info.url ?? "") else { throw URLError(.badURL) }       // somebody may write in workers.json
+                    (theirs, answered) = (try await Self.identity(of: url), true)
+                } catch { (theirs, answered) = (nil, false) }
+                lock.withLock {
+                    m.up = theirs == engine.identity
+                    m.info.lastError = m.up ? nil : answered ? "it makes other vectors by now" : "it does not answer"
+                }
+                startPumps()
+            }
+        }
     }
 
     /// 0 pauses a worker: it ends what it holds and gets nothing new. More than 0 lets it go on; one that was cut off for wrong
@@ -218,21 +251,19 @@ public final class WorkerPool {
             return Array(m.held.values)
         }
         guard let held else { throw HTTPError(404, "no worker \(id)") }
-        for job in held { requeue(job, HTTPError(502, "\(id) was taken out")) }
+        held.forEach(requeue)
         save()
         startPumps()
     }
 
     /// Ordered vectors for `texts`. `hop` (solo, or forwarded by another pool) stays local.
     public func embed(_ texts: [String], hop: Bool) async throws -> [[Float]] {
+        if !hop { askRemotes() }
         let now = Date()
         let (active, local) = lock.withLock { (members.filter { self.active($0, now) }, members[0]) }
-        if hop || active.count <= 1 || texts.count < 2 {
-            let one = hop ? local : (active.first ?? local)
-            if !one.isPull { return try await run(texts, on: one) }
-        }
+        if hop || active.allSatisfy({ $0 === local }) || (texts.count < 2 && active.first === local) { return try await run(texts, on: local) }
         // somebody may leave while chunks wait: look again now and then who can take them
-        let watch = Task { while !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000_000); self.startPumps() } }
+        let watch = Task { while !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000_000); self.askRemotes(); self.startPumps() } }
         defer { watch.cancel() }
         // A call of the Neural Engine has room for a fixed number of tokens and costs the same however few are in it: texts of one length
         // share a chunk. The longest go first, so that nobody waits for a long one at the end.
@@ -257,13 +288,16 @@ public final class WorkerPool {
         }
     }
 
-    /// A chunk that failed: back to the front of the queue, or fail its request after maxTries.
-    private func requeue(_ job: PullJob, _ error: Error) {
-        var job = job
-        job.tries += 1
-        if job.tries >= Self.maxTries { job.continuation.resume(throwing: error); return }
-        lock.withLock { shared.insert(job, at: 0) }
-        startPumps()
+    /// A chunk that failed: back to the front of the queue. After `maxTries` this Mac has the last word: a request fails only when its own
+    /// engine cannot do it.
+    private func requeue(_ job: PullJob) {
+        var next = job
+        next.tries += 1
+        if next.tries >= Self.maxTries {
+            let local = lock.withLock { members[0] }
+            Task { do { job.continuation.resume(returning: try await self.run(job.texts, on: local)) } catch { job.continuation.resume(throwing: error) } }
+        } else { lock.withLock { shared.insert(next, at: 0) } }
+        startPumps()        // also for the chunks that still wait: whoever failed has stopped taking them
     }
 
     /// Make sure every local/remote worker with weight > 0 has its pump tasks running on the queue
@@ -272,8 +306,8 @@ public final class WorkerPool {
         let start: [Member] = lock.withLock {
             guard !shared.isEmpty else { return [] }
             var list: [Member] = []
-            let here = localWorks(Date())
-            for m in members where !m.isPull && (m.info.url == nil ? here : m.info.weight > 0) {
+            let now = Date(), here = localWorks(now)
+            for m in members where !m.isPull && (m.info.url == nil ? here : active(m, now)) {
                 let want = m.info.url == nil ? engine.workerCount + 1 : 2
                 let have = pumping[ObjectIdentifier(m)] ?? 0
                 if have < want {
@@ -294,7 +328,7 @@ public final class WorkerPool {
         let local = member.info.url == nil
         while true {
             let jobs: [PullJob] = lock.withLock {
-                guard local ? localWorks(Date()) : member.info.weight > 0, !shared.isEmpty else {
+                guard local ? localWorks(Date()) : active(member, Date()), !shared.isEmpty else {
                     pumping[ObjectIdentifier(member)] = max(0, (pumping[ObjectIdentifier(member)] ?? 1) - 1)
                     return []
                 }
@@ -320,7 +354,7 @@ public final class WorkerPool {
                 }
             } catch {
                 lock.withLock { pumping[ObjectIdentifier(member)] = max(0, (pumping[ObjectIdentifier(member)] ?? 1) - 1) }
-                for job in jobs { requeue(job, error) }
+                jobs.forEach(requeue)
                 return
             }
         }
@@ -339,7 +373,11 @@ public final class WorkerPool {
             }
             return vectors
         } catch {
-            lock.withLock { member.info.errors += 1; member.info.lastError = String(describing: error) }
+            lock.withLock {
+                member.info.errors += 1
+                member.info.lastError = error is URLError ? "it does not answer" : String(describing: error)
+                member.up = false
+            }
             throw error
         }
     }
@@ -347,7 +385,7 @@ public final class WorkerPool {
     private func remote(_ texts: [String], url: String) async throws -> [[Float]] {
         var request = URLRequest(url: URL(string: url + "/api/embed")!)
         request.httpMethod = "POST"
-        request.timeoutInterval = 600
+        request.timeoutInterval = Self.pullTimeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: Self.hopHeader)
         request.httpBody = try JSONSerialization.data(withJSONObject: ["model": engine.model, "input": texts])
@@ -400,7 +438,7 @@ public final class WorkerPool {
                         member.info.lastError = "did not answer in \(Int(timeout)) s"
                         return j
                     }
-                    if let late { self.requeue(late, HTTPError(504, "\(member.info.id) did not answer in \(Int(timeout)) s")) }
+                    if let late { self.requeue(late) }
                 }
                 return (job.id, job.texts)
             }
@@ -469,7 +507,7 @@ public final class WorkerPool {
             if member.badResults >= 3 { member.info.weight = 0 }
             return member.badResults >= 3
         }
-        requeue(job, HTTPError(502, "\(member.info.id): \(problem)"))
+        requeue(job)
         return HTTPError(422, "\(problem)\(off ? "; this worker gets no more work" : "")")
     }
 

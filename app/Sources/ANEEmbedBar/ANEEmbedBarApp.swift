@@ -48,7 +48,7 @@ extension AppModel {
         switch phase {
         case .serving: return Mac.sentence(macs)
         case .loading: return ("Waking up…", "The Neural Engine gets the model ready.")
-        case .failed(let why): return ("Chippy could not start.", why)
+        case .failed(let why): return ("Chippy could not start.", why.hasSuffix(".") ? why : why + ".")
         case .stopped: return ("Asleep.", "Nobody gets vectors until you wake it up.")
         }
     }
@@ -184,7 +184,10 @@ struct SettingsCard: View {
             if model.acceptVolunteers {
                 note("Opens the port on this Mac's tailscale address, for joining only. Who has the command can join, so give it to your own Macs only.")
                 Toggle("On the local network too", isOn: $model.volunteersOnLAN)
-                if let join = model.joinCommand, !model.needsRestart { copy("Copy the command for the other Mac", join) }
+                if case .serving = model.phase, !model.needsRestart {
+                    if let join = model.joinCommand { copy("Copy the command for the other Mac", join) }
+                    else { note("This Mac has no Tailscale address, so nobody can reach it. Turn Tailscale on, then Sleep and Wake up. Or allow the local network too.") }
+                }
             }
             if case .serving(let url) = model.phase { copy("Copy the address for programs here", url + "/api/embed") }
             if let vision = model.visionStatus { note(vision.prefix(1).uppercased() + vision.dropFirst()) }

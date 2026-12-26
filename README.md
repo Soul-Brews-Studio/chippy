@@ -26,18 +26,21 @@ the name says what.
 **Add a Mac** offers your own Macs that are online in your tailnet and in `~/.ssh/config`; any other name that `ssh` knows can
 be typed. Chippy then
 
-1. signs in there with ssh, with a key only (it never asks for a password),
+1. signs in there with ssh, with a key only (it never asks for a password; when that Mac has none yet, the panel has the
+   command to copy),
 2. looks what is missing, and copies the program and, if that Mac has none, the model (1.3 GB) to `~/ane-volunteer`,
 3. starts it. The work travels through that same ssh line, so nothing has to listen on a network, on either side.
 
 When Chippy quits or the line breaks, the program there ends; the next start calls the same Macs again. The first time, that
 Mac compiles the model for its own Neural Engine: 3 min 24 s on an M6, and seconds from then on. It needs Apple silicon and
-macOS 15.
+macOS 15. A copy that breaks off leaves nothing behind there. If your ssh config opens forwards for that Mac, Chippy's line opens
+them too, for as long as it runs: then give Chippy a host entry of its own.
 
 **Who sees what:** a Mac that helps sees the texts it turns into vectors, in memory, and stores none of them. So add only
 Macs that may see them. Each one gets a key of its own for each line, through standard input and never in a command line, and
 it opens nothing but the pool's own work calls. Requests that other programs send to `/api/embed` are taken from this Mac only,
-as long as the host is `127.0.0.1`.
+as long as the host is `127.0.0.1`. A web page cannot change the pool, and another Chippy (`POST /api/workers` with its `url`) is
+added only with the key of the pool, which only your account can read.
 
 Macs that you cannot reach by ssh can still join by themselves, see [Volunteers](#run). That door is closed until somebody opens
 it: Settings › *Let other Macs ask to join*.
@@ -78,8 +81,10 @@ cd app
 (cd tokenizer-ffi && cargo build --release)
 swift build -c release            # .build/release/ane-embed and ANEEmbedBar
 swift test
-APP_NAME=Chippy APP_ID=com.example.chippy zsh make_app.sh   # Chippy.app, version = CalVer of the build day
+APP_NAME=Chippy zsh make_app.sh   # Chippy.app, version = CalVer of the build day
 ```
+
+The app needs the model before its first start: that is the next step.
 
 ## Make the model assets
 

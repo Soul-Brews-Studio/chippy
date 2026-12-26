@@ -31,12 +31,14 @@ final class HelpersTests: XCTestCase {
     }
 
     func testTheReasonInWords() {
-        XCTAssertEqual(LineError.of(code: 255, "me@mini: Permission denied (publickey).").text, "it did not let this Mac sign in. Try ssh in Terminal first")
-        let away = LineError.of(code: 255, "ssh: connect to host mini port 22: Operation timed out")
+        func of(_ code: Int32, _ last: String) -> LineError { .of(code: code, last, ssh: "me@mini") }
+        XCTAssertEqual(of(255, "me@mini: Permission denied (publickey).").text, "it knows no key of this Mac. Once in Terminal: ssh-copy-id me@mini")
+        XCTAssertEqual(of(255, "Host key verification failed.").text, "this Mac does not know its key. Once in Terminal: ssh me@mini")
+        let away = of(255, "ssh: connect to host mini port 22: Operation timed out")
         XCTAssertTrue(away.takesAPerson && away.mayPass)                   // a typing error at first; asleep, once it has worked
-        XCTAssertFalse(LineError.of(code: 255, "Connection to mini closed by remote host.").takesAPerson)
-        XCTAssertEqual(LineError.of(code: 3, "").text, "the line ended (3)")
-        let broken = LineError.of(code: 1, "ane-embed: no model here")
+        XCTAssertFalse(of(255, "Connection to mini closed by remote host.").takesAPerson)
+        XCTAssertEqual(of(3, "").text, "the line ended (3)")
+        let broken = of(1, "ane-embed: no model here")
         XCTAssertTrue(broken.takesAPerson && !broken.mayPass)
         XCTAssertEqual(broken.text, "no model here")
     }
@@ -153,6 +155,28 @@ final class HelpersTests: XCTestCase {
         XCTAssertTrue(Helpers(file: file).list.isEmpty)
     }
 
+    /// A copy that breaks off leaves nothing on the other Mac, and one that arrives takes the place of what was there.
+    func testNothingIsLeftOfACopy() async throws {
+        let (program, model) = try kit()
+        func there() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("home/ane-volunteer").path).sorted() }
+        _ = try write("home/ane-volunteer/model-a/manifest.json", #"{"vector_space_identity": "another"}"#)
+        let helpers = Helpers(file: folder.appendingPathComponent("helpers.json")), pool = WorkerPool(engine: PretendEngine(), file: folder.appendingPathComponent("workers.json"))
+        helpers.add(Helper(name: "reef", ssh: "me@reef"))
+        try pretendSsh(#"case "$*" in *"tar -xf"*) for last; do :; done; head -c 90000 | HOME="\#(folder.path)/home" /bin/sh -c "$last" 2>/dev/null; echo "Connection to reef closed by remote host." >&2; exit 255;; esac"#)
+        helpers.open(pool: pool, door: 7, program: program, model: model)
+        try await until("the end of the copy") { if case .away = helpers.list.first?.state { return true } else { return false } }
+        XCTAssertEqual(try there(), ["ane-embed", "model-a"])
+        XCTAssertEqual(read("home/ane-volunteer/model-a/manifest.json"), #"{"vector_space_identity": "another"}"#)
+        helpers.end("reef")
+        try pretendSsh()
+        helpers.open(pool: pool, door: 7, program: program, model: model)
+        try await until("helping") { helpers.list.first?.state == .helping }
+        XCTAssertEqual(try there(), ["ane-embed", "kit-id", "model-a"])
+        XCTAssertEqual(read("home/ane-volunteer/model-a/manifest.json"), #"{"vector_space_identity": "pretend:one"}"#)
+        helpers.endAll()
+        try await until("the end of the program over there") { read("home/over") != nil }
+    }
+
     /// What the ssh config has for that Mac besides, and what of it does not work right now, is none of this line's business.
     func testForwardsOfTheSshConfigDoNotEndTheLine() async throws {
         try pretendSsh(#"case "$*" in *" -R "*) printf 'bind [127.0.0.1]:8080: Address already in use\nCould not request local forwarding.\nWarning: remote port forwarding failed for listen port 8080\nAllocated port 50505 for remote forward to 127.0.0.1:9\n' >&2;; esac"#)
@@ -185,7 +209,7 @@ final class HelpersTests: XCTestCase {
         let helpers = Helpers(file: folder.appendingPathComponent("helpers.json"))
         helpers.add(Helper(name: "reef", ssh: "me@reef", worked: true))
         helpers.open(pool: WorkerPool(engine: PretendEngine(), file: folder.appendingPathComponent("workers.json")), door: 7, program: program, model: model)
-        try await until("the reason") { helpers.list.first?.state == .failed("it did not let this Mac sign in. Try ssh in Terminal first") }
+        try await until("the reason") { helpers.list.first?.state == .failed("it knows no key of this Mac. Once in Terminal: ssh-copy-id me@reef") }
         helpers.endAll()
     }
 

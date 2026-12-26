@@ -37,26 +37,31 @@ public struct Mac: Identifiable, Equatable, Sendable {
         default: return nil
         }
     }
+    /// What a person has to type for it, when that is all it takes.
+    public var command: String? { why?.range(of: LineError.inTerminal).map { String(why![$0.upperBound...]) } }
 
     /// Everybody: this Mac first, then the ones that somebody here brought in, then who came by itself.
-    /// `rate`: this Mac's own, from its engine, which counts every call; the pool counts whole requests.
-    public static func list(name: String, rate: Double, pool: [WorkerPool.Info], helpers: [(helper: Helper, state: HelperState, since: Date)], now: Date = Date()) -> [Mac] {
+    /// `rate`: this Mac's own, from its engine, which counts every call; the pool counts whole requests. `waking`: this Mac gets ready, and
+    /// calls the others after that.
+    public static func list(name: String, rate: Double, pool: [WorkerPool.Info], helpers: [(helper: Helper, state: HelperState, since: Date)], waking: Bool = false, now: Date = Date()) -> [Mac] {
         var out: [Mac] = [], left = pool
         func take(_ id: String) -> WorkerPool.Info? { left.firstIndex { $0.id == id }.map { left.remove(at: $0) } }
         if let i = take("local") {
-            let busy = rate >= 1 || i.inFlight > 0
-            out.append(Mac(id: i.id, name: name, kind: .this, state: busy ? .working : i.weight > 0 ? .ready : .paused, texts: i.texts, errors: i.errors, rate: rate))
+            // paused is what somebody asked for, so it says that, also while it checks the others' answers or helps out: its speed tells the latter
+            let on = i.weight > 0, rate = on ? rate : i.textsPerSecond
+            out.append(Mac(id: i.id, name: name, kind: .this, state: !on ? .paused : rate >= 1 || i.inFlight > 0 ? .working : .ready, texts: i.texts, errors: i.errors, rate: rate))
         }
         for (h, s, since) in helpers {
             let i = take("pull:" + h.name)
             var mac = Mac(id: "pull:" + h.name, name: h.name, kind: .helper, state: .paused, texts: i?.texts ?? 0, errors: i?.errors ?? 0, rate: i?.textsPerSecond ?? 0, ssh: h.ssh)
             switch s {
-            case .off: mac.state = .paused
+            case .off: mac.state = waking && h.on ? .joining("waits for \(name)", nil) : .paused
             case .calling: mac.state = .joining("calling", nil)
             case .copying(let share): mac.state = .joining(share == nil ? "sending the program" : "sending the model", share)
             case .preparing: mac.state = .joining("getting ready" + Self.time(now.timeIntervalSince(since)), nil)      // minutes, the first time
             case .helping: mac.state = i.map(Self.state) ?? .joining("getting ready", nil)
-            case .away(let why): mac.state = .away(why)
+            // the pool knows better: who still asks for work is not away, whatever went wrong once, and who was cut off does not come back by itself
+            case .away(let why): mac.state = i.flatMap { ($0.weight <= 0 && $0.lastError != nil) || ($0.silentFor ?? .infinity) < WorkerPool.pullAlive ? Self.state($0) : nil } ?? .away(why)
             case .failed(let why): mac.state = .failed(why)
             }
             out.append(mac)
@@ -90,13 +95,28 @@ public struct Mac: Identifiable, Equatable, Sendable {
         case (_, 1): first = "Ready."
         default: first = "Ready, \(there.count) Macs."
         }
-        for m in macs { if case .failed(let why) = m.state { return (first, "\(m.name) needs you: \(why).") } }
+        for m in macs { if case .failed(let why) = m.state { return (first, "\(m.name) needs you: \(why.components(separatedBy: ". ")[0]).") } }     // what to do stands in its row
         for m in macs { if case .joining = m.state { return (first, "\(m.name) is joining: \(m.word)…") } }
         if there.isEmpty { return (first, "Who needs vectors gets them all the same: \(macs.first?.name ?? "this Mac") helps out.") }
         let away = macs.filter { if case .away = $0.state { return true } else { return false } }
+        // a guest is there as long as its join command runs, and only somebody at that Mac can start it again
+        if let a = away.first(where: { $0.kind == .guest }) { return (first, "\(a.name) is away. It comes back when its join command runs again.") }
         if let a = away.first { return (first, away.count == 1 ? "\(a.name) is away and comes back by itself." : "\(away.count) Macs are away and come back by themselves.") }
         return (first, working.isEmpty ? "Waiting for texts to turn into vectors." : "Turning texts into vectors.")
     }
+}
+
+/// What each Mac has done since this app started. The pool forgets a Mac that leaves, and counts from 0 when it comes back.
+public struct Done {
+    private var macs: [String: (last: Int, all: Int)] = [:]
+    public init() {}
+    /// `now`: what the pool says. Returns everything that this Mac has done.
+    public mutating func count(_ id: String, _ now: Int) -> Int {
+        let was = macs[id] ?? (0, 0)
+        macs[id] = (now, was.all + (now >= was.last ? now - was.last : now))
+        return macs[id]!.all
+    }
+    public var all: Int { macs.values.reduce(0) { $0 + $1.all } }
 }
 
 /// The Macs that could be asked: those of the same person in the tailnet, by the name that ssh knows.

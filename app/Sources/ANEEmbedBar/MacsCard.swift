@@ -43,21 +43,7 @@ struct MacRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 11) {
-                Circle().fill(color).frame(width: 10, height: 10)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(mac.name).font(Type.name).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
-                    HStack(spacing: 5) {
-                        Text(mac.word).foregroundStyle(color)
-                        if mac.kind == .this { Text("· this Mac").foregroundStyle(Theme.muted) }
-                    }
-                    .font(Type.small).lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                VStack(alignment: .trailing, spacing: 2) {
-                    if mac.state == .working { Text("\(Int(mac.rate.rounded()))/s").font(Type.strong).foregroundStyle(Theme.text) }
-                    if mac.texts > 0 { Text("\(mac.texts.formatted()) texts").font(Type.small).foregroundStyle(Theme.muted) }
-                }
-                .monospacedDigit().fixedSize()
+                Button { model.opened = open ? nil : mac.id } label: { line }.buttonStyle(.plain).accessibilityHint(open ? "Tells less" : "Tells more")
                 if let (icon, words) = action {
                     Button { model.press(mac) } label: { Image(systemName: icon) }
                         .buttonStyle(Round()).help(words).accessibilityLabel(words)
@@ -66,14 +52,41 @@ struct MacRow: View {
             .frame(minHeight: 40)
             if case .joining(_, let share?) = mac.state { Bar(share: share) }
             if let why = mac.why, !open, mac.kind != .this { note(why.prefix(1).uppercased() + why.dropFirst() + ".").lineLimit(2) }
+            if let c = mac.command {
+                Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(c, forType: .string); model.copied = c } label: {
+                    Label(model.copied == c ? "Copied" : "Copy the command", systemImage: model.copied == c ? "checkmark" : "doc.on.doc")
+                }
+                .buttonStyle(Press(height: 34, wide: false)).padding(.leading, 21)
+            }
             if open { more }
         }
         .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 8)
         .background(over ? Color.white.opacity(0.04) : .clear)
         .contentShape(Rectangle())
-        .onTapGesture { model.opened = open ? nil : mac.id }
         .hand($over)
         .contextMenu { if mac.kind != .this { Button("Take \(mac.name) out") { model.takeOut(mac) } } }
+    }
+
+    /// Who, how, and how much.
+    private var line: some View {
+        HStack(spacing: 11) {
+            Circle().fill(color).frame(width: 10, height: 10)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(mac.name).font(Type.name).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 5) {
+                    Text(mac.word).foregroundStyle(color)
+                    if mac.kind == .this { Text("· this Mac").foregroundStyle(Theme.muted) }
+                }
+                .font(Type.small).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 2) {
+                if mac.state == .working || mac.rate >= 1 { Text("\(Int(mac.rate.rounded()))/s").font(Type.strong).foregroundStyle(Theme.text) }
+                if mac.texts > 0 { Text("\(mac.texts.formatted()) texts").font(Type.small).foregroundStyle(Theme.muted) }
+            }
+            .monospacedDigit().fixedSize()
+        }
+        .contentShape(Rectangle())
     }
 
     /// What the button does now.
@@ -93,7 +106,7 @@ struct MacRow: View {
             switch mac.kind {
             case .this: note("Chippy runs here. Paused, it still helps out when nobody else is there.")
             case .helper: note("It comes in over ssh as \(mac.ssh ?? mac.name). Its program ends when you pause it or when Chippy sleeps.")
-            case .guest: note("It joined by itself, with the join command.")
+            case .guest: note("It joined by itself, with the join command, and is there as long as that runs.")
             case .peer: note("This pool calls it at \(mac.id).")
             }
             if mac.errors > 0 { note("\(mac.errors) \(mac.errors == 1 ? "part" : "parts") went wrong and \(mac.errors == 1 ? "was" : "were") done again.") }

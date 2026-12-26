@@ -111,9 +111,15 @@ public final class HelperLine: @unchecked Sendable {
             let size = Self.size(model)
             guard there.freeKB > size / 1024 * 5 / 4 else { throw LineError("it has too little room for the model (\(size / 1_000_000) MB)", person: true) }
             say(.copying(0))
-            let name = model.lastPathComponent, new = "\"$D/.new-$$\""
-            // unpacked beside the place, then moved: a copy that breaks off never looks like a whole one
-            _ = try await run("umask 077; D=\"$HOME/ane-volunteer\"; N=\(new); mkdir -p \"$N\" && tar -xf - -C \"$N\" && { [ ! -e \"$D/\(name)\" ] || mv \"$D/\(name)\" \"$D/\(name).old-$$\"; } && mv \"$N/\(name)\" \"$D/\(name)\" && rmdir \"$N\" && echo \(Self.short(pool.engine.identity)) > \"$D/kit-id\"",
+            let name = model.lastPathComponent
+            // unpacked beside the place, then moved: a copy that breaks off never looks like a whole one, and leaves nothing behind. The model
+            // that was there makes other vectors, so it goes too
+            _ = try await run("""
+                umask 077; D="$HOME/ane-volunteer"; N="$D/.new-$$"; trap 'rm -rf "$N"' EXIT
+                find "$D" -maxdepth 1 -name ".new-*" -mmin +1440 -exec rm -rf {} + 2>/dev/null
+                mkdir -p "$N" && tar -xf - -C "$N" && { [ ! -e "$D/\(name)" ] || mv "$D/\(name)" "$N/before"; } && mv "$N/\(name)" "$D/\(name)" &&
+                echo \(Self.short(pool.engine.identity)) > "$D/kit-id"
+                """,
                               copying: ("/usr/bin/tar", ["-cf", "-", "--exclude", "packages", "-C", model.deletingLastPathComponent().path, name])) { [weak self] sent in
                 self?.say(.copying(min(Double(sent) / Double(max(size, 1)), 0.99)))
             }
@@ -150,7 +156,7 @@ public final class HelperLine: @unchecked Sendable {
         }
         try? input.fileHandleForWriting.close()
         if over { throw CancellationError() }
-        throw LineError.of(code: code, lock.withLock { refused } ? "remote port forwarding failed" : errors.last)
+        throw LineError.of(code: code, lock.withLock { refused } ? "remote port forwarding failed" : errors.last, ssh: helper.ssh)
     }
 
     // MARK: ssh
@@ -176,7 +182,7 @@ public final class HelperLine: @unchecked Sendable {
         let code = try await ssh(["-o", "ClearAllForwardings=yes"], "exec /bin/sh -c '\(command.replacingOccurrences(of: "'", with: "'\\''"))'", input: input) { all.add($0) }
         if source.isRunning { source.terminate() }
         if over { throw CancellationError() }
-        guard code == 0 else { throw LineError.of(code: code, all.last) }
+        guard code == 0 else { throw LineError.of(code: code, all.last, ssh: helper.ssh) }
         return all.text
     }
 
@@ -277,10 +283,14 @@ struct LineError: Error, Equatable {
     var mayPass = false           // unless it has worked before: then the Mac is asleep, or elsewhere
     init(_ text: String, person: Bool = false, mayPass: Bool = false) { (self.text, takesAPerson, self.mayPass) = (text, person, mayPass) }
 
-    static func of(code: Int32, _ last: String) -> LineError {
+    /// What stands before a command that a person can type.
+    static let inTerminal = "Once in Terminal: "
+
+    /// `ssh`: what ssh was given. The commands name it, for ssh keeps what it learns under that name.
+    static func of(code: Int32, _ last: String, ssh: String) -> LineError {
         let l = last.lowercased()
-        if l.contains("permission denied") { return .init("it did not let this Mac sign in. Try ssh in Terminal first", person: true) }
-        if l.contains("host key verification failed") || l.contains("remote host identification") { return .init("this Mac does not know it yet. Sign in once with ssh in Terminal", person: true) }
+        if l.contains("permission denied") { return .init("it knows no key of this Mac. \(inTerminal)ssh-copy-id \(ssh)", person: true) }
+        if l.contains("host key verification failed") || l.contains("remote host identification") { return .init("this Mac does not know its key. \(inTerminal)ssh \(ssh)", person: true) }
         if l.contains("could not resolve") { return .init("there is no Mac with this name", person: true, mayPass: true) }
         if l.contains("timed out") || l.contains("no route") || l.contains("is down") { return .init("it does not answer", person: true, mayPass: true) }
         if l.contains("connection refused") { return .init("it does not take ssh. Turn on Remote Login there", person: true, mayPass: true) }
@@ -332,11 +342,13 @@ public final class Helpers: @unchecked Sendable {
     public var list: [(helper: Helper, state: HelperState, since: Date)] { lock.withLock { all.map { ($0, states[$0.name] ?? .off, since[$0.name] ?? Date()) } } }
 
     public func add(_ h: Helper) { lock.withLock { all.removeAll { $0.name == h.name }; all.append(h) }; save() }
-    /// A new one by its ssh name. Two Macs may have the same short name; the same Mac again keeps the one it has.
-    @discardableResult public func add(ssh: String) -> Helper {
+    /// A new one by its ssh name, and the name it is known by. Two Macs may have the same short name; the same Mac again keeps the one it has,
+    /// whoever signs in there from now on.
+    @discardableResult public func add(ssh: String, name known: String? = nil) -> Helper {
+        func host(_ s: String) -> String { (s.split(separator: "@").last.map(String.init) ?? s).lowercased() }
         let h: Helper = lock.withLock {
-            if let i = all.firstIndex(where: { $0.ssh == ssh }) { all[i].on = true; return all[i] }
-            let short = Helper.name(of: ssh), name = all.contains { $0.name == short } ? (2...).lazy.map { "\(short)-\($0)" }.first { n in !self.all.contains { $0.name == n } }! : short
+            if let i = all.firstIndex(where: { host($0.ssh) == host(ssh) }) { (all[i].ssh, all[i].on) = (ssh, true); return all[i] }
+            let short = known ?? Helper.name(of: ssh), name = all.contains { $0.name == short } ? (2...).lazy.map { "\(short)-\($0)" }.first { n in !self.all.contains { $0.name == n } }! : short
             all.append(Helper(name: name, ssh: ssh))
             return all.last!
         }

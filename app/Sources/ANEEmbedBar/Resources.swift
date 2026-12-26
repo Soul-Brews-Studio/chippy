@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 
-/// This process's CPU % (all cores, so 200% = two cores busy) since the last sample, and
-/// its memory footprint: the number Activity Monitor shows as "Memory".
+/// This process's part of the CPU since the last sample, all cores together being 100% as for the
+/// whole Mac beside it, and its memory footprint: the number Activity Monitor shows as "Memory".
 struct ResourceSampler {
     private var lastCPU: Double?
     private var lastAt: Date?
@@ -13,7 +13,7 @@ struct ResourceSampler {
         let cpu = seconds(usage.ru_utime) + seconds(usage.ru_stime)
         let now = Date()
         var percent: Double?
-        if let lastCPU, let lastAt, now > lastAt { percent = 100 * (cpu - lastCPU) / now.timeIntervalSince(lastAt) }
+        if let lastCPU, let lastAt, now > lastAt { percent = 100 * (cpu - lastCPU) / now.timeIntervalSince(lastAt) / Double(ProcessInfo.processInfo.activeProcessorCount) }
         lastCPU = cpu
         lastAt = now
         return (percent, footprintMB())

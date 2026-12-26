@@ -37,6 +37,9 @@ public final class Assets {
 
     public init(root: URL = Assets.defaultRoot) throws {
         self.root = root
+        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("manifest.json").path) else {
+            throw EmbedError.assets("there is no model in \(root.path) yet. The README says how to make it: Make the model assets")
+        }
         manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: root.appendingPathComponent("manifest.json")))
         embedScaled = try Data(contentsOf: root.appendingPathComponent("embed_scaled.f16"), options: .alwaysMapped)
         let m = manifest
