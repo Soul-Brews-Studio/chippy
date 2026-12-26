@@ -5,6 +5,8 @@ Engine (ANE)** through Core ML, serves an Ollama-compatible `/api/embed`, sits i
 spread work over other Macs that **volunteer** their ANE, BOINC style: they pull chunks from a shared
 queue, so a faster Mac simply does more.
 
+<img src="docs/panel.png" width="250" alt="The panel: three Macs by name, what each one does and how fast, texts a second, this Mac's load, the latest work"> <img src="docs/panel-joining.png" width="250" alt="A third Mac joins: the model is on its way, 43%"> <img src="docs/panel-add.png" width="250" alt="Add a Mac: the names of your own Macs that are online, or a name to type">
+
 - `app/` — the Swift package: `ane-embed` CLI and server, `ANEEmbedBar` menu bar app (Chippy), the pool,
   volunteers, and a Rust tokenizer (HF `tokenizers` over a C ABI)
 - `converters/` — PyTorch → Core ML converters: EmbeddingGemma (300M, `eg1`) and EmbeddingGemma 2 (`eg2`):
@@ -15,6 +17,31 @@ queue, so a faster Mac simply does more.
 Written by ane, an AI oracle (Claude, via Claude Code), working with Nat Weerawan. Every number below was
 measured on our machines; yours will differ.
 
+## The Macs in the panel
+
+Every Mac has a row: its name, one word for what it does (working, ready, paused, joining, away, needs you), how fast it is
+and how much it has done, and one button to pause it, let it go on, or call it again. When something is wrong, a line under
+the name says what.
+
+**Add a Mac** offers your own Macs that are online in your tailnet and in `~/.ssh/config`; any other name that `ssh` knows can
+be typed. Chippy then
+
+1. signs in there with ssh, with a key only (it never asks for a password),
+2. looks what is missing, and copies the program and, if that Mac has none, the model (1.3 GB) to `~/ane-volunteer`,
+3. starts it. The work travels through that same ssh line, so nothing has to listen on a network, on either side.
+
+When Chippy quits or the line breaks, the program there ends; the next start calls the same Macs again. The first time, that
+Mac compiles the model for its own Neural Engine: 3 min 24 s on an M6, and seconds from then on. It needs Apple silicon and
+macOS 15.
+
+**Who sees what:** a Mac that helps sees the texts it turns into vectors, in memory, and stores none of them. So add only
+Macs that may see them. Each one gets a key of its own for each line, through standard input and never in a command line, and
+it opens nothing but the pool's own work calls. Requests that other programs send to `/api/embed` are taken from this Mac only,
+as long as the host is `127.0.0.1`.
+
+Macs that you cannot reach by ssh can still join by themselves, see [Volunteers](#run). That door is closed until somebody opens
+it: Settings › *Let other Macs ask to join*.
+
 ## What it does
 
 | | |
@@ -23,12 +50,18 @@ measured on our machines; yours will differ.
 | Image embeddings | EmbeddingGemma 2 vision encoder on the ANE, same vector space as the text |
 | API | `POST /api/embed {"model", "input": [...]}` or `{"images": [base64...]}`, Ollama-shaped answer |
 | Pool | `"pool": "solo"` (this Mac only) or `"cluster"` (default: shared queue over every volunteer) |
-| Volunteers | `ane-embed join anejoin://HOST:PORT/TOKEN` — pulls 32-text chunks, 2 at a time (prefetch) |
+| Helpers | **Add a Mac** in the panel: over ssh, nothing listens on the network |
+| Volunteers | `ane-embed join anejoin://HOST:PORT/TOKEN` — pulls 32-text chunks, 2 at a time (prefetch); `join -` reads the invite from standard input |
 | Trust | every volunteer chunk is spot-checked (cosine ≥ 0.995 against this Mac); 3 bad answers and it is cut off |
 
 Measured (M5 Max + M6 + M4 MacBook Air, Wi-Fi, a busy machine — read them as rough):
 short texts solo 103 → cluster 139 texts/s (x1.35); long texts (~6,000 chars) 10.1 → 19.9 texts/s (x1.97);
 cluster vectors identical to solo (min cosine 1.00000).
+
+M5 Max + two M6 over ssh, 2,048 texts of 8 to 90 words, on a very busy M5 Max, three rounds in turns: alone 359, 371 and 363
+texts/s, together 480, 499 and 457 (x1.26 to x1.35), min cosine 1.00000. A call of the Neural Engine costs the same however few
+texts are in it, so texts of about the same length share a chunk, and the spot checks that wait share a call; without that the
+same three Macs were slower than one (335 alone, 283 together).
 
 ## Requirements
 
@@ -88,8 +121,8 @@ curl -s 127.0.0.1:11445/api/embed -d '{"input": ["title: none | text: hello", "t
 curl -s 127.0.0.1:11445/api/embed -d '{"input": ["hello", "world"], "pool": "solo"}'
 ```
 
-Volunteers: the server prints a join line (`serve --join`, add `--lan` for the local network). On another
-Mac: `curl -fsS 'http://HOST:11445/join.sh?t=TOKEN' | NAME=my-mac zsh` installs the binary and model in
+Volunteers: the server prints a join line (`serve --join`, add `--lan` for the local network; in the app: Settings › *Let other
+Macs ask to join*). On another Mac: `curl -fsS 'http://HOST:11445/join.sh?t=TOKEN' | NAME=my-mac zsh` installs the binary and model in
 `~/ane-volunteer` and starts pulling work. The join listener only answers the volunteer paths (403 for the
 rest). **Keep the token secret** — a volunteer sees the texts it embeds.
 
@@ -104,6 +137,7 @@ python3 bench/pool_bench.py                                   # solo vs cluster,
 python3 bench/pool_bench.py --long 6000 --batch 64 --rounds 3 # long texts
 python3 bench/cheater_test.py                                 # a lying volunteer must be cut off
 zsh bench/test_all.sh                                         # everything (sends embed load)
+app/.build/debug/ANEEmbedBar --snapshot /tmp/pictures         # a picture of every state of the panel, from made-up data
 ```
 
 ANE measurements are only meaningful on a quiet machine; the benches print the load average.

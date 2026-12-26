@@ -20,5 +20,6 @@ let package = Package(
         .executableTarget(name: "ane-embed", dependencies: ["ANEEmbedCore", "ANEEmbedHTTP"]),
         .executableTarget(name: "ANEEmbedBar", dependencies: ["ANEEmbedCore", "ANEEmbedHTTP"]),
         .testTarget(name: "ANEEmbedCoreTests", dependencies: ["ANEEmbedCore"]),
+        .testTarget(name: "ANEEmbedHTTPTests", dependencies: ["ANEEmbedHTTP"]),
     ]
 )

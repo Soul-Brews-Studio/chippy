@@ -4,7 +4,7 @@ import Foundation
 
 /// ane-embed embed [--workers N] TEXT...      print {"embeddings": [...]} for the texts
 /// ane-embed serve [--port 11435] [--host 127.0.0.1] [--allow-network] [--workers N]
-let usage = "usage: ane-embed ane-stats [--interval 1] | ane-embed embed TEXT... | ane-embed serve [--port 11435] [--host 127.0.0.1] [--allow-network] [--workers N] [--assets DIR] | ane-embed prep IMAGE OUT_PREFIX | ane-embed images --assets <embeddinggemma2-w16> [--layout v1|v2] IMAGE... | ane-embed join anejoin://HOST:PORT/TOKEN [--name N] [--slots 2]"
+let usage = "usage: ane-embed ane-stats [--interval 1] | ane-embed embed TEXT... | ane-embed serve [--port 11435] [--host 127.0.0.1] [--allow-network] [--workers N] [--assets DIR] | ane-embed prep IMAGE OUT_PREFIX | ane-embed images --assets <embeddinggemma2-w16> [--layout v1|v2] IMAGE... | ane-embed join anejoin://HOST:PORT/TOKEN|- [--name N] [--slots 2] (- reads the invite from standard input and ends with it)"
 
 var args = Array(CommandLine.arguments.dropFirst())
 func option(_ name: String) -> String? {
@@ -49,6 +49,13 @@ do {
         try Data("{\"columns\": \(image.columns), \"rows\": \(image.rows)}\n".utf8).write(to: URL(fileURLWithPath: args[1] + ".json"))
         print("\(args[0]): \(image.columns) x \(image.rows) patches -> \(args[1]).f32")
         exit(0)
+    }
+    // `join -`: the invite is the first line of standard input, so that no list of processes shows its token. Who opened that input
+    // holds the line: when it ends, so does this, also while the model is still being prepared.
+    if command == "join", let i = args.firstIndex(of: "-") {
+        guard let invite = readLine(), !invite.isEmpty else { FileHandle.standardError.write("ane-embed: no invite came on standard input\n".data(using: .utf8)!); exit(2) }
+        args[i] = invite
+        Thread.detachNewThread { while readLine() != nil {}; exit(0) }
     }
     let workers = Int(option("--workers") ?? "2") ?? 2
     let layout = option("--layout")
@@ -95,7 +102,7 @@ do {
             let e2 = try await Engine(assets: try Assets(root: URL(fileURLWithPath: (extra as NSString).expandingTildeInPath)), workers: 1)
             server.addModel(e2)
         }
-        try server.start()
+        try await server.start()
         FileHandle.standardError.write("ane-embed: serving http://\(host):\(port)/api/embed\n".data(using: .utf8)!)
         while true { try await Task.sleep(nanoseconds: 3_600_000_000_000) }
     case "bench":

@@ -1,10 +1,19 @@
 import AppKit
+import ANEEmbedHTTP
 import Charts
 import SwiftUI
 
+@main
+enum Main {
+    @MainActor static func main() {
+        let a = CommandLine.arguments
+        if let i = a.firstIndex(of: "--snapshot"), a.count > i + 1 { return Snapshot.run(a[i + 1]) }
+        ANEEmbedBarApp.main()
+    }
+}
+
 /// Menu bar app: serves embeddinggemma:ane-w8a16 on the ANE at /api/embed and shows
 /// what it is doing. No Dock icon (accessory app).
-@main
 struct ANEEmbedBarApp: App {
     @StateObject private var model = AppModel()
 
@@ -23,7 +32,7 @@ struct ANEEmbedBarApp: App {
 }
 
 extension AppModel {
-    var isBusy: Bool { if case .serving = phase { return stats.textsPerSecond >= 1 } else { return false } }
+    var isBusy: Bool { if case .serving = phase { return rate >= 1 } else { return false } }
 
     var mood: Mascot.Mood {
         switch phase {
@@ -34,162 +43,174 @@ extension AppModel {
         }
     }
 
-    var moodLine: String {
-        switch mood {
-        case .busy: return "Crunching vectors on the Neural Engine"
-        case .idle: return "Awake and waiting for texts"
-        case .loading: return "Waking up… loading models"
-        case .failed: return "Something went wrong"
-        case .asleep: return "Sleeping. Press Start to wake me"
+    /// How it is, and what else there is to know.
+    var words: (String, String) {
+        switch phase {
+        case .serving: return Mac.sentence(macs)
+        case .loading: return ("Waking up…", "The Neural Engine gets the model ready.")
+        case .failed(let why): return ("Chippy could not start.", why)
+        case .stopped: return ("Asleep.", "Nobody gets vectors until you wake it up.")
         }
     }
 }
 
+/// The panel under the sign in the menu bar. From the top: how it is, the Macs that work together, how fast, this Mac, what came last.
 struct StatusView: View {
     @ObservedObject var model: AppModel
-    @State private var showSettings = false
+    var still = false
+    @State private var height: CGFloat = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
-            hero
-            NowView(stats: model.stats)
-            ResourcesView(system: model.system, appCPU: model.cpuPercent, appMemoryMB: model.memoryMB)
-            cards
-            WorkersView(model: model)
-            RecentRequestsView(requests: Array(model.stats.lastRequests.prefix(4)))
-            if case .failed(let why) = model.phase {
-                Text(why).font(.caption).foregroundStyle(Theme.peach).lineLimit(4)
-            }
-            if let vision = model.visionStatus {
-                Label(vision, systemImage: "photo").font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
-            }
-            DisclosureGroup(isExpanded: $showSettings) { settings.padding(.top, 6) } label: {
-                Label("Settings", systemImage: "slider.horizontal.3").font(.callout)
-            }
-            controls
+        Group {
+            if height > model.room {        // more than the screen holds: only then it scrolls
+                ScrollView(.vertical, showsIndicators: false) { measured }.frame(height: model.room)
+            } else { measured }
         }
-        .padding(16)
-        .frame(width: 360)
+        .frame(width: Size.panel)
         .background(LinearGradient(colors: [Color(red: 0.09, green: 0.11, blue: 0.16), Color(red: 0.06, green: 0.07, blue: 0.10)],
                                    startPoint: .top, endPoint: .bottom))
+        .preferredColorScheme(.dark)
+        .tint(Theme.mint)
+    }
+
+    private var measured: some View {
+        content.fixedSize(horizontal: false, vertical: true).onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: Size.gap) {
+            header
+            MacsCard(model: model)
+            speed
+            ResourcesView(system: model.system, appCPU: model.cpuPercent, appMemoryMB: model.memoryMB)
+            RecentRequestsView(requests: Array(model.stats.lastRequests.prefix(3)))
+            if model.showSettings { SettingsCard(model: model) }
+            footer
+        }
+        .padding(Size.pad)
     }
 
     private var header: some View {
-        HStack(spacing: 12) {
-            Mascot(mood: model.mood, size: 58, animating: model.panelOpen, superSaiyan: model.superSaiyan)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("Chippy").font(.system(size: 18, weight: .bold, design: .rounded))
-                    Text("v" + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")
-                         + " (" + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?") + ")")
-                        .font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted)
-                }
-                Text(model.moodLine).font(.system(size: 11.5)).foregroundStyle(Theme.muted)
-                if case .serving(let url) = model.phase {
-                    Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(url + "/api/embed", forType: .string) } label: {
-                        HStack(spacing: 5) {
-                            Circle().fill(Theme.mint).frame(width: 6, height: 6)
-                            Text(url.replacingOccurrences(of: "http://", with: "")).font(.system(size: 11, design: .monospaced))
-                            Image(systemName: "doc.on.doc").font(.system(size: 9))
-                        }
-                        .foregroundStyle(Theme.mint)
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Theme.mint.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(.plain).help("Copy the /api/embed URL")
-                }
+        let words = model.words
+        return HStack(spacing: 14) {
+            Mascot(mood: model.mood, size: 74, animating: model.panelOpen && !still, superSaiyan: model.superSaiyan)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(words.0).font(Type.title).foregroundStyle(Theme.text)
+                Text(words.1).font(Type.body).foregroundStyle(Theme.muted)
             }
+            .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
+        .accessibilityElement(children: .combine)
     }
 
-    private var hero: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(String(format: "%.0f", model.stats.textsPerSecond))
-                    .font(.system(size: 40, weight: .heavy, design: .rounded)).monospacedDigit()
-                    .contentTransition(.numericText())
-                    .animation(.snappy, value: model.stats.textsPerSecond)
-                Text("texts/s").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.muted)
-                Spacer()
-                Text("peak \(Int(model.peak))").font(.system(size: 11, design: .rounded)).foregroundStyle(Theme.muted)
+    private var speed: some View {
+        Card {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("\(Int(model.rate.rounded()))").font(Type.number).monospacedDigit().foregroundStyle(Theme.text)
+                    .contentTransition(.numericText()).animation(.snappy, value: model.rate)
+                Text("texts a second").font(Type.body).foregroundStyle(Theme.muted)
+                Spacer(minLength: 0)
+                Text("best \(Int(model.peak))").font(Type.small).monospacedDigit().foregroundStyle(Theme.muted)
             }
             Chart(Array(model.history.enumerated()), id: \.offset) { point in
                 AreaMark(x: .value("s", point.offset), y: .value("texts/s", point.element))
-                    .interpolationMethod(.catmullRom)
+                    .interpolationMethod(.monotone)
                     .foregroundStyle(LinearGradient(colors: [Theme.mint.opacity(0.55), Theme.mint.opacity(0.02)], startPoint: .top, endPoint: .bottom))
                 LineMark(x: .value("s", point.offset), y: .value("texts/s", point.element))
-                    .interpolationMethod(.catmullRom)
+                    .interpolationMethod(.monotone)
                     .foregroundStyle(Theme.mint)
                     .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round))
             }
             .chartXAxis(.hidden).chartYAxis(.hidden)
             .chartYScale(domain: 0...max(10, model.history.max() ?? 0))
-            .frame(height: 54)
-            Text("last 60 seconds").font(.system(size: 10)).foregroundStyle(Theme.muted)
+            .frame(height: 56)
+            HStack {
+                Text("a minute ago")
+                Spacer()
+                Text("\(model.texts.formatted()) texts so far").monospacedDigit()
+                Spacer()
+                Text("now")
+            }
+            .font(Type.small).foregroundStyle(Theme.muted)
         }
-        .padding(12)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private var cards: some View {
-        let s = model.stats
-        let padding = s.slots > 0 ? 1 - Double(s.tokens) / Double(s.slots) : 0
-        return Grid(horizontalSpacing: 8, verticalSpacing: 8) {
-            GridRow {
-                StatCard(symbol: "text.bubble.fill", tint: Theme.sky, value: s.texts.formatted(), caption: "texts embedded")
-                StatCard(symbol: "arrow.left.arrow.right", tint: Theme.lemon, value: s.requests.formatted(),
-                         caption: s.errors == 0 ? "requests · no errors" : "requests · \(s.errors) errors")
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                switch model.phase {
+                case .serving:
+                    Button { model.stop() } label: { Label("Sleep", systemImage: "moon.zzz.fill") }.buttonStyle(Press())
+                        .help("Ends the service here and the help of the other Macs")
+                case .loading: Button {} label: { Label("Waking up…", systemImage: "hourglass") }.buttonStyle(Press()).disabled(true)
+                case .stopped, .failed: Button { model.start() } label: { Label("Wake up", systemImage: "sun.max.fill") }.buttonStyle(Press(kind: .primary))
+                }
+                Button { model.showSettings.toggle() } label: { Label("Settings", systemImage: "slider.horizontal.3") }.buttonStyle(Press())
             }
-            GridRow {
-                StatCard(symbol: "number", tint: Theme.sky, value: s.tokens.formatted(), caption: "tokens")
-                StatCard(symbol: "square.stack.3d.up.fill", tint: Theme.peach,
-                         value: s.slots > 0 ? String(format: "%.0f%%", 100 * padding) : "–", caption: "padding") {
-                    Ring(fraction: padding, tint: Theme.peach)
+            HStack {
+                Text("Chippy " + (still ? "26.12.26" : Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")).font(Type.small).foregroundStyle(Theme.muted)
+                Spacer()
+                Button("Quit") { NSApplication.shared.terminate(nil) }.buttonStyle(Press(kind: .quiet, height: 28, wide: false))
+            }
+        }
+    }
+}
+
+struct SettingsCard: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Card(title: "Settings") {
+            Toggle("Show Chippy on the screen while it works", isOn: $model.saiyanPopup)
+            HStack {
+                Text("Jobs at once on this Mac")
+                Spacer()
+                Stepper("\(model.workers)", value: $model.workers, in: 1...4).monospacedDigit()
+            }
+            HStack {
+                Text("Port")
+                Spacer()
+                TextField("11435", value: $model.port, format: .number.grouping(.never)).textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing).frame(width: 80)
+            }
+            if model.host != "127.0.0.1" {
+                HStack {
+                    Text("Open at")
+                    Spacer()
+                    TextField("127.0.0.1", text: $model.host).textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing).frame(width: 150)
                 }
             }
+            Toggle("Let other Macs ask to join", isOn: $model.acceptVolunteers)
+            if model.acceptVolunteers {
+                note("Opens the port on this Mac's tailscale address, for joining only. Who has the command can join, so give it to your own Macs only.")
+                Toggle("On the local network too", isOn: $model.volunteersOnLAN)
+                if let join = model.joinCommand, !model.needsRestart { copy("Copy the command for the other Mac", join) }
+            }
+            if case .serving(let url) = model.phase { copy("Copy the address for programs here", url + "/api/embed") }
+            if let vision = model.visionStatus { note(vision.prefix(1).uppercased() + vision.dropFirst()) }
+            if let e = model.v2Error { note(e) }
+            if model.needsRestart { Button { model.restart() } label: { Label("Restart to use this", systemImage: "arrow.clockwise") }.buttonStyle(Press(kind: .primary)) }
         }
+        .toggleStyle(Wide())
+        .font(Type.body).foregroundStyle(Theme.soft)
     }
 
-    private var settings: some View {
-        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
-            GridRow {
-                Text("Host").foregroundStyle(Theme.muted)
-                TextField("127.0.0.1", text: $model.host).textFieldStyle(.roundedBorder).frame(width: 150)
-            }
-            GridRow {
-                Text("Port").foregroundStyle(Theme.muted)
-                TextField("11435", value: $model.port, format: .number.grouping(.never)).textFieldStyle(.roundedBorder).frame(width: 80)
-            }
-            GridRow {
-                Text("Workers").foregroundStyle(Theme.muted)
-                Stepper("\(model.workers)", value: $model.workers, in: 1...4)
-            }
-            GridRow {
-                Text("Popup").foregroundStyle(Theme.muted)
-                Toggle("Super Saiyan Chippy on screen while the ANE works", isOn: $model.saiyanPopup)
-                    .toggleStyle(.switch).controlSize(.mini).font(.system(size: 11))
-            }
-            Text("A non-loopback host must be this Mac's Tailscale address (100.64.0.0/10). Restart to apply.")
-                .font(.system(size: 10)).foregroundStyle(Theme.muted).gridCellColumns(2)
+    private func note(_ s: String) -> some View { Text(s).font(Type.small).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true) }
+    private func copy(_ words: String, _ what: String) -> some View {
+        Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(what, forType: .string); model.copied = words } label: {
+            Label(model.copied == words ? "Copied" : words, systemImage: model.copied == words ? "checkmark" : "doc.on.doc")
         }
-        .font(.callout)
+        .buttonStyle(Press(height: 36))
     }
+}
 
-    private var controls: some View {
-        let serving: Bool = { if case .serving = model.phase { return true } else { return false } }()
-        return HStack(spacing: 8) {
-            Button { model.restart() } label: {
-                Label(serving ? "Restart" : "Start", systemImage: serving ? "arrow.clockwise" : "play.fill")
-            }
-            .buttonStyle(.borderedProminent).tint(Theme.mint.opacity(0.8))
-            Button { model.stop() } label: { Label("Sleep", systemImage: "moon.zzz.fill") }
-                .disabled(!serving)
+/// Words on the left, the switch on the right edge.
+struct Wide: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack {
+            configuration.label
             Spacer()
-            Button { NSApplication.shared.terminate(nil) } label: { Image(systemName: "power") }
-                .help("Quit")
+            Toggle("", isOn: configuration.$isOn).labelsHidden().toggleStyle(.switch).controlSize(.small)
         }
-        .controlSize(.regular)
     }
 }

@@ -1,6 +1,7 @@
 import ANEEmbedCore
 import ANEEmbedHTTP
-import Foundation
+import AppKit
+import SystemConfiguration
 
 /// The app's state: settings, the engine and server it owns, and a 1 s poll of the
 /// counters (plus ANE watts when a mactop exporter is listening on :9101).
@@ -18,9 +19,27 @@ final class AppModel: ObservableObject {
     @Published var memoryMB: Double?
     private var sampler = ResourceSampler()
     @Published var system = SystemMonitor.Reading()
-    @Published var workerList: [WorkerPool.Info] = []
-    @Published var workerMessage: String?
     private var monitor = SystemMonitor()
+
+    /// Everybody in the pool, for the panel.
+    @Published var macs: [Mac] = []
+    /// All Macs together, texts a second and texts so far.
+    @Published var rate: Double = 0
+    @Published var texts = 0
+    /// The row that shows more, and the question for another Mac.
+    @Published var opened: String?
+    @Published var asking = false
+    @Published var typed = ""
+    @Published var message: String?
+    @Published var nearby: [(name: String, ssh: String)] = []
+    @Published var showSettings = false
+    @Published var copied: String?
+    /// How high the panel may be on this screen.
+    var room: CGFloat { (NSScreen.screens.first?.visibleFrame.height ?? 900) - 14 }
+    /// This Mac's name, as in Sharing: "mini" of mini.local.
+    let name = SCDynamicStoreCopyLocalHostName(nil).map { $0 as String } ?? "this Mac"
+    private let helpers = Helpers()
+    private var door: UInt16?
     @Published var port: Int = UserDefaults.standard.object(forKey: "port") as? Int ?? 11435 {
         didSet { UserDefaults.standard.set(port, forKey: "port") }
     }
@@ -58,7 +77,11 @@ final class AppModel: ObservableObject {
     /// throttles its CPU and timers and stretches every request.
     private var activity: NSObjectProtocol?
 
-    init() {
+    /// `sample`: for pictures. Nothing starts, and nothing is asked.
+    init(sample: Bool = false) {
+        if sample { running = wanted; return }
+        // their programs end with this one, also when it is not asked nicely: ssh ends when its input does
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [helpers] _ in helpers.endAll() }
         schedulePoll()
         if UserDefaults.standard.object(forKey: "autostart") as? Bool ?? true { start() }
     }
@@ -79,7 +102,7 @@ final class AppModel: ObservableObject {
     var title: String {
         switch phase {
         case .serving:
-            if stats.textsPerSecond >= 1 { return "\(Int(stats.textsPerSecond))/s" }
+            if rate >= 1 { return "\(Int(rate))/s" }
             if let u = aneUtilization, u >= 5 {
                 let g = system.aneBandwidthGBs.map { " · \(Int($0.rounded())) GB/s" } ?? ""
                 return "ANE \(Int(u.rounded()))%\(g)"
@@ -96,7 +119,7 @@ final class AppModel: ObservableObject {
         switch phase {
         case .serving:
             if superSaiyan { return "flame.fill" }
-            let busy = stats.textsPerSecond >= 1 || (aneUtilization ?? 0) >= 5
+            let busy = rate >= 1 || (aneUtilization ?? 0) >= 5
             return busy ? "cpu.fill" : "cpu"
         case .loading: return "hourglass"
         case .failed: return "exclamationmark.triangle.fill"
@@ -107,6 +130,7 @@ final class AppModel: ObservableObject {
     func start() {
         guard phase == .stopped || { if case .failed = phase { return true } else { return false } }() else { return }
         phase = .loading
+        Task { await refresh() }
         let (host, port, workers) = (host, UInt16(port), workers)
         Task {
             do {
@@ -114,13 +138,12 @@ final class AppModel: ObservableObject {
                 if let existing = self.engine, existing.workerCount == workers { engine = existing }
                 else { engine = try await Engine(assets: try Assets(), workers: workers) }
                 let allow = host != "127.0.0.1"
-                // volunteers (0.3): also listen on this Mac's tailscale address for the join kit and the
-                // work endpoints only, so other Macs can join while the embed API stays on loopback
-                let join = UserDefaults.standard.object(forKey: "acceptVolunteers") as? Bool ?? true
+                // volunteers (0.3): when somebody turned it on, also listen on this Mac's tailscale address for the join kit
+                // and the work endpoints only, so other Macs can join while the embed API stays on loopback
                 let server = try EmbedServer(engine: engine, host: host, port: port, allowNetwork: allow,
-                                             joinHosts: join ? EmbedServer.joinAddresses(lan: UserDefaults.standard.object(forKey: "volunteersOnLAN") as? Bool ?? true) : [])
+                                             joinHosts: self.acceptVolunteers ? EmbedServer.joinAddresses(lan: self.volunteersOnLAN) : [])
                 self.joinCommand = server.joinCommand
-                try server.start()
+                try await server.start()
                 // EmbeddingGemma 2 beside v1 when its assets are exported, attached once it has compiled
                 // for the ANE (v1 serves meanwhile): requests naming its tag go to it; everything else,
                 // the pool included, stays on v1 until stored vectors are re-embedded.
@@ -150,23 +173,46 @@ final class AppModel: ObservableObject {
                 self.engine = engine
                 self.server = server
                 self.phase = .serving("http://\(host):\(port)")
+                self.running = self.wanted
+                self.door = try? await server.openDoor()
+                self.openLines()
+                await self.refresh()
                 self.activity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Serving embeddings on the ANE")
             } catch {
-                self.phase = .failed(String(describing: error))
+                let why = String(describing: error)
+                self.phase = .failed(why.prefix(1).uppercased() + why.dropFirst())
+                await self.refresh()
             }
         }
     }
 
     func stop() {
+        helpers.endAll()
         server?.stop()
-        server = nil
+        (server, door) = (nil, nil)
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
         phase = .stopped
+        Task { await refresh() }
     }
 
     func restart() { stop(); start() }
+
+    // MARK: settings that take a restart
+
+    /// Other Macs may ask to join: the port is then open on this Mac's tailscale address, for the join kit and the work calls. Off until
+    /// somebody turns it on.
+    @Published var acceptVolunteers: Bool = UserDefaults.standard.bool(forKey: "acceptVolunteers") {
+        didSet { UserDefaults.standard.set(acceptVolunteers, forKey: "acceptVolunteers") }
+    }
+    @Published var volunteersOnLAN: Bool = UserDefaults.standard.bool(forKey: "volunteersOnLAN") {
+        didSet { UserDefaults.standard.set(volunteersOnLAN, forKey: "volunteersOnLAN") }
+    }
+    private var running = ""
+    private var wanted: String { "\(host) \(port) \(workers) \(acceptVolunteers) \(acceptVolunteers && volunteersOnLAN)" }
+    /// What runs is not what the settings say.
+    var needsRestart: Bool { if case .serving = phase { return running != wanted } else { return false } }
 
     private func schedulePoll() {
         poll?.invalidate()
@@ -176,33 +222,82 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func addWorker(url: String, weight: Double) {
-        guard let pool = server?.pool else { workerMessage = "start the server first"; return }
+    // MARK: the other Macs
+
+    private func openLines() {
+        guard let server, let door, let engine, let program = server.kitBinary else { return }
+        helpers.open(pool: server.pool, door: door, program: program, model: engine.assets.root)
+    }
+
+    /// The one button of a row.
+    func press(_ mac: Mac) {
+        guard let pool = server?.pool else { return start() }        // asleep: any of them wakes Chippy up
+        switch (mac.kind, mac.state) {
+        case (.helper, .working), (.helper, .ready), (.helper, .joining): helpers.set(mac.name, on: false)
+        case (.helper, _): helpers.end(mac.name); helpers.set(mac.name, on: true); try? pool.setWeight(id: mac.id, 100); openLines()
+        case (_, .working), (_, .ready): try? pool.setWeight(id: mac.id, 0)
+        default: try? pool.setWeight(id: mac.id, 100)
+        }
+        Task { await refresh() }
+    }
+
+    func takeOut(_ mac: Mac) {
+        if mac.kind == .helper { helpers.forget(mac.name) } else { try? server?.pool.remove(id: mac.id) }
+        opened = nil
+        Task { await refresh() }
+    }
+
+    /// Opens the question, and looks which Macs could be meant.
+    func ask() {
+        (asking, message, typed) = (true, nil, "")
         Task {
-            do { _ = try await pool.add(url: url, weight: weight); workerMessage = "added \(url)" }
-            catch { workerMessage = "\(error)" }
-            workerList = pool.list()
+            let here = Set(macs.flatMap { [$0.name, $0.ssh ?? ""] })
+            nearby = await Nearby.find().filter { !here.contains($0.name) && !here.contains($0.ssh) && $0.name != name.lowercased() }
         }
     }
 
-    func removeWorker(id: String) {
-        guard let pool = server?.pool else { return }
-        do { try pool.remove(id: id); workerMessage = nil } catch { workerMessage = "\(error)" }
-        workerList = pool.list()
+    func add() {
+        let words = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if words.hasPrefix("http://"), let pool = server?.pool {       // a Chippy that this pool shall call
+            message = "Asking it…"
+            Task {
+                do { _ = try await pool.add(url: words, weight: 100); asking = false } catch { message = String(describing: error) }
+                await refresh()
+            }
+            return
+        }
+        guard let target = Helper.target(words) else { message = "That is not a name for ssh. It looks like mini, or me@mini."; return }
+        guard ![name.lowercased(), "localhost", "127.0.0.1"].contains(Helper.name(of: target)) else { message = "This Mac is in already."; return }
+        helpers.add(ssh: target)
+        asking = false
+        openLines()
+        Task { await refresh() }
     }
 
     private func refresh() async {
         if let engine { stats = engine.stats.snapshot(window: 2) }
-        history = Array((history + [stats.textsPerSecond]).suffix(60))
-        peak = max(peak, stats.textsPerSecond)
+        let pool = server?.pool.list(window: 4) ?? []
+        var all = Mac.list(name: name, rate: server == nil ? 0 : stats.textsPerSecond, pool: pool.isEmpty ? [asleep] : pool, helpers: helpers.list)
+        switch phase {
+        case .loading: all[0].state = .joining("waking up", nil)
+        case .failed(let why): all[0].state = .failed(why)
+        default: break
+        }
+        if all != macs { macs = all }
+        rate = macs.reduce(0) { $0 + $1.rate }
+        texts = max(texts, macs.reduce(0) { $0 + $1.texts })
+        history = Array((history + [rate]).suffix(60))
+        peak = max(peak, rate)
         (cpuPercent, memoryMB) = sampler.sample()
-        workerList = server?.pool.list() ?? []
         var monitor = self.monitor
         system = await monitor.read()
         self.monitor = monitor
         aneWatts = system.aneWatts
         updatePopup()
     }
+
+    /// Without a server this Mac is in the list all the same, paused.
+    private var asleep: WorkerPool.Info { .init(id: "local", url: nil, weight: 0) }
 
     private func updatePopup() {
         let on = saiyanPopup && superSaiyan
