@@ -103,13 +103,14 @@ public final class EmbedServer {
         return allowNetwork && octets.count == 4 && octets[0] == 100 && (64...127).contains(octets[1])
     }
 
-    public func start() throws {
+    /// Returns when it listens. A port that another program has is an error that says so.
+    public func start() async throws {
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { return }
             connection.start(queue: self.queue)
             self.receive(connection, buffer: Data())
         }
-        listener.start(queue: queue)
+        do { try await Self.open(listener, on: queue) } catch NWError.posix(.EADDRINUSE) { throw HTTPError(0, "port \(port) is used by another program") }
         for l in joinListeners {
             l.stateUpdateHandler = { state in
                 if case .failed(let e) = state { FileHandle.standardError.write("ane-embed: join listener failed: \(e)\n".data(using: .utf8)!) }
@@ -118,27 +119,62 @@ public final class EmbedServer {
             l.newConnectionHandler = { [weak self] connection in
                 guard let self else { return }
                 connection.start(queue: self.queue)
-                self.receive(connection, buffer: Data(), joinOnly: true)
+                self.receive(connection, buffer: Data(), only: Self.forVolunteers)
             }
             l.start(queue: queue)
         }
     }
 
-    public func stop() { listener.cancel(); joinListeners.forEach { $0.cancel() } }
+    /// What a listener answers besides the main one: the join kit, the work calls and /health; the door for ssh has no kit.
+    static let forVolunteers = ["/join", "/api/work/", "/health"], forHelpers = ["/api/work/", "/health"]
 
-    func receive(_ connection: NWConnection, buffer: Data, joinOnly: Bool = false) {
+    public func stop() { listener.cancel(); joinListeners.forEach { $0.cancel() }; door?.cancel() }
+
+    /// A door on this Mac only, for the Macs that come in over ssh: it knows the work calls and /health, nothing else. Its port is any free one.
+    private var door: NWListener?
+    public func openDoor() async throws -> UInt16 {
+        if let port = door?.port?.rawValue, port > 0 { return port }
+        let p = NWParameters.tcp
+        p.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let l = try NWListener(using: p)
+        l.newConnectionHandler = { [weak self] connection in
+            guard let self else { return }
+            connection.start(queue: self.queue)
+            self.receive(connection, buffer: Data(), only: Self.forHelpers)
+        }
+        door = l
+        try await Self.open(l, on: queue)
+        return l.port?.rawValue ?? 0
+    }
+
+    private static func open(_ l: NWListener, on queue: DispatchQueue) async throws {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            let done = Once(c)
+            l.stateUpdateHandler = { state in
+                switch state {
+                case .ready: done(.success(()))
+                case .failed(let e), .waiting(let e): done(.failure(e))
+                case .cancelled: done(.failure(CancellationError()))
+                default: break
+                }
+            }
+            l.start(queue: queue)
+        }
+    }
+
+    func receive(_ connection: NWConnection, buffer: Data, only: [String]? = nil) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, done, error in
             guard let self else { return }
             var buffer = buffer
             if let data { buffer.append(data) }
             if let request = HTTPRequest(buffer) {
-                Task(priority: .userInitiated) { await self.respond(connection, to: request, joinOnly: joinOnly) }
+                Task(priority: .userInitiated) { await self.respond(connection, to: request, only: only) }
             } else if buffer.count > EmbedServer.maxBody + 65536 {
                 self.send(connection, status: 413, body: Data("{\"error\":\"request body is too large\"}".utf8))
             } else if done || error != nil {
                 connection.cancel()
             } else {
-                self.receive(connection, buffer: buffer, joinOnly: joinOnly)
+                self.receive(connection, buffer: buffer, only: only)
             }
         }
     }
@@ -154,10 +190,10 @@ public final class EmbedServer {
         }
     }
 
-    func respond(_ connection: NWConnection, to request: HTTPRequest, joinOnly: Bool = false) async {
+    func respond(_ connection: NWConnection, to request: HTTPRequest, only: [String]? = nil) async {
         do {
-            if joinOnly, !(request.path.hasPrefix("/join") || request.path.hasPrefix("/api/work/") || request.path == "/health") {
-                throw HTTPError(403, "this address is for volunteers: /join.sh, /api/work/*, /health")
+            if let only, !only.contains(where: request.path.hasPrefix) {
+                throw HTTPError(403, "this address is for volunteers: \(only.joined(separator: ", "))")
             }
             if request.path.hasPrefix("/join"), request.path != "/api/join" {
                 try serveKit(connection, request)
@@ -176,14 +212,14 @@ public final class EmbedServer {
                 let weight = (object["weight"] as? NSNumber)?.doubleValue ?? 100
                 if let url = object["url"] as? String {
                     send(connection, status: 200, body: try JSONEncoder().encode(try await pool.add(url: url, weight: weight)))
-                } else if object["id"] as? String == "local" {
-                    pool.setLocalWeight(weight)
+                } else if let id = object["id"] as? String {     // weight 0 pauses it
+                    try pool.setWeight(id: id, weight)
                     send(connection, status: 200, body: try JSONEncoder().encode(["workers": pool.list()]))
-                } else { throw HTTPError(400, "url is required (or id: local with a weight)") }
+                } else { throw HTTPError(400, "give a url to add, or the id of a worker with a weight (0 pauses it)") }
             case ("DELETE", "/api/workers"):
-                let id = request.query["url"] ?? request.query["id"] ??
-                    ((try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any])?["url"] as? String
-                guard let id else { throw HTTPError(400, "give ?url=<worker url>") }
+                let body = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
+                let id = request.query["id"] ?? request.query["url"] ?? body?["id"] as? String ?? body?["url"] as? String
+                guard let id else { throw HTTPError(400, "give the id of a worker, as GET /api/workers names it") }
                 try pool.remove(id: id)
                 send(connection, status: 200, body: try JSONEncoder().encode(["workers": pool.list()]))
             case ("POST", "/api/embed"):
@@ -227,7 +263,7 @@ public final class EmbedServer {
                     "listening": ([host] + joinHosts).map { "\($0):\(port)" },
                     "note": joinCommand == nil ? "loopback only: no tailscale address found, other Macs cannot reach this pool" : "any Mac on the tailnet joins with the command"]))
             case ("POST", "/api/work/claim"):
-                guard let o = try JSONSerialization.jsonObject(with: request.body) as? [String: Any], o["token"] as? String == pool.joinToken else {
+                guard let o = try JSONSerialization.jsonObject(with: request.body) as? [String: Any], pool.admits(token: o["token"] as? String, name: o["worker"] as? String) else {
                     throw HTTPError(401, "wrong or missing join token")
                 }
                 let wait = min(25, max(0, (o["wait"] as? NSNumber)?.doubleValue ?? 20))
@@ -238,7 +274,7 @@ public final class EmbedServer {
                     send(connection, status: 204, body: Data())
                 }
             case ("POST", "/api/work/result"):
-                guard let o = try JSONSerialization.jsonObject(with: request.body) as? [String: Any], o["token"] as? String == pool.joinToken else {
+                guard let o = try JSONSerialization.jsonObject(with: request.body) as? [String: Any], pool.admits(token: o["token"] as? String, name: o["worker"] as? String) else {
                     throw HTTPError(401, "wrong or missing join token")
                 }
                 guard let id = o["id"] as? String, let rows = o["embeddings"] as? [[NSNumber]] else { throw HTTPError(400, "id and embeddings are required") }
@@ -387,5 +423,16 @@ struct Health: Encodable {
             return VisionInfo(model: tag, layouts: v.layouts, loaded: v.loadedLayouts, default_layout: v.manifest.default_layout,
                               images: v.images, prep_seconds: v.prepSeconds, predict_seconds: v.predictSeconds)
         }
+    }
+}
+
+/// Resumes a continuation the first time, whatever is said after that.
+final class Once<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<T, Error>?
+    init(_ c: CheckedContinuation<T, Error>) { waiting = c }
+    func callAsFunction(_ r: Result<T, Error>) {
+        let c = lock.withLock { defer { waiting = nil }; return waiting }
+        c?.resume(with: r)
     }
 }

@@ -8,6 +8,7 @@ public final class Stats {
         public var at: Date
         public var texts: Int, tokens: Int
         public var milliseconds: Double
+        public init(id: Int, at: Date, texts: Int, tokens: Int, milliseconds: Double) { (self.id, self.at, self.texts, self.tokens, self.milliseconds) = (id, at, texts, tokens, milliseconds) }
     }
 
     public struct Snapshot: Codable {

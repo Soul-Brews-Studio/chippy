@@ -2,6 +2,21 @@ import ANEEmbedCore
 import Foundation
 import Security
 
+/// What the pool needs of this Mac's engine.
+public protocol PoolEngine: AnyObject {
+    var identity: String { get }          // the vector space: only workers with the same one take part
+    var model: String { get }
+    var dimensions: Int { get }
+    var workerCount: Int { get }
+    func embed(_ texts: [String]) async throws -> [[Float]]
+}
+
+extension Engine: PoolEngine {
+    public var identity: String { assets.manifest.vector_space_identity }
+    public var model: String { assets.manifest.model_tag }
+    public var dimensions: Int { assets.manifest.output_dim ?? assets.manifest.hidden }
+}
+
 /// The embed workers this server spreads requests over: always "local" (this Mac's
 /// engine) plus any remote /api/embed services added through /api/workers.
 ///
@@ -11,14 +26,20 @@ import Security
 /// the queue (at most `maxTries` times). Weight only says whether a worker takes part (> 0). A remote is
 /// only accepted when its /health names the same vector_space_identity as the local
 /// engine, so vectors from different models can never be mixed.
+///
+/// Weight 0 pauses a worker. When everybody is paused or gone, this Mac does the work all the same: a request never waits for nobody.
 public final class WorkerPool {
-    public struct Info: Codable {
+    public struct Info: Codable, Equatable {
         public var id: String
         public var url: String?
         public var weight: Double
         public var texts = 0, requests = 0, errors = 0, inFlight = 0
         public var textsPerSecond = 0.0
         public var lastError: String?
+        /// A volunteer: the seconds since it last asked for work. Past `pullAlive` it counts as away.
+        public var silentFor: Double?
+
+        public init(id: String, url: String?, weight: Double) { (self.id, self.url, self.weight) = (id, url, weight) }
     }
 
     final class Member {
@@ -53,14 +74,18 @@ public final class WorkerPool {
     /// The shared queue, and how many pump tasks each local/remote worker has running on it.
     private var shared: [PullJob] = []
     private var pumping: [ObjectIdentifier: Int] = [:]
-    let engine: Engine
+    let engine: any PoolEngine
     let file: URL
     /// The secret a volunteer shows to claim work (join.json beside workers.json, made once).
     public let joinToken: String
+    /// Macs that somebody here asked to help, over ssh: each has a key of its own, which ends with its line.
+    private var keys: [String: String] = [:]
+    /// Volunteers that somebody took out. Without this they were back with their next claim, a moment later.
+    private var out: Set<String> = []
     private var members: [Member]
     private let lock = NSLock()
 
-    public init(engine: Engine, file: URL = Assets.defaultRoot.deletingLastPathComponent().appendingPathComponent("workers.json")) {
+    public init(engine: any PoolEngine, file: URL = Assets.defaultRoot.deletingLastPathComponent().appendingPathComponent("workers.json")) {
         self.engine = engine
         self.file = file
         var saved: [Info] = []
@@ -74,9 +99,7 @@ public final class WorkerPool {
            let token = saved["token"], !token.isEmpty {
             joinToken = token
         } else {
-            var bytes = [UInt8](repeating: 0, count: 18)
-            _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-            joinToken = Data(bytes).base64EncodedString().replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "+", with: "-")
+            joinToken = Self.secret()
             if let data = try? JSONEncoder().encode(["token": joinToken]) {
                 try? data.write(to: joinFile, options: .atomic)
                 try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: joinFile.path)
@@ -84,19 +107,65 @@ public final class WorkerPool {
         }
     }
 
-    public func list() -> [Info] {
+    private static func secret() -> String {
+        var bytes = [UInt8](repeating: 0, count: 18)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return Data(bytes).base64EncodedString().replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "+", with: "-")
+    }
+
+    /// Everybody in the pool, this Mac first. The rate is the mean over the last `window` seconds, 10 at most.
+    public func list(window: TimeInterval = 10) -> [Info] {
         lock.withLock {
-            let cutoff = Date().addingTimeInterval(-10)
+            let now = Date(), span = min(max(window, 1), 10)
             return members.map { m in
-                m.window.removeAll { $0.0 < cutoff }
+                m.window.removeAll { now.timeIntervalSince($0.0) > 10 }
                 var info = m.info
-                info.textsPerSecond = Double(m.window.reduce(0) { $0 + $1.1 }) / 10
+                info.textsPerSecond = Double(m.window.reduce(0) { now.timeIntervalSince($1.0) <= span ? $0 + $1.1 : $0 }) / span
+                if m.isPull { info.silentFor = now.timeIntervalSince(m.lastSeen) }
                 return info
             }
         }
     }
 
     public var hasRemotes: Bool { lock.withLock { members.count > 1 } }
+
+    /// Takes part now: not paused, and a volunteer has asked for work lately. Call with the lock held.
+    private func active(_ m: Member, _ now: Date) -> Bool { m.info.weight > 0 && (!m.isPull || now.timeIntervalSince(m.lastSeen) < Self.pullAlive) }
+    /// This Mac works when it is not paused, and also when nobody else is there. Call with the lock held.
+    private func localWorks(_ now: Date) -> Bool { members[0].info.weight > 0 || !members.dropFirst().contains { active($0, now) } }
+
+    // MARK: who may take part
+
+    /// The key for a Mac that is asked to help. It opens the work calls for that name only, until `dismiss`.
+    public func admit(_ name: String) -> String {
+        let key = Self.secret()
+        lock.withLock { keys[Self.clean(name)] = key; out.remove(Self.clean(name)) }
+        return key
+    }
+
+    /// The line with this key has ended: so does the key, and what that Mac still held goes back to the others at once. When a newer
+    /// line has taken its place, nothing happens.
+    public func dismiss(_ name: String, key: String) {
+        let id = "pull:" + Self.clean(name)
+        let held: [PullJob] = lock.withLock {
+            guard keys[Self.clean(name)] == key else { return [] }
+            keys[Self.clean(name)] = nil
+            guard let i = members.firstIndex(where: { $0.info.id == id }) else { return [] }
+            let m = members.remove(at: i)
+            defer { m.held = [:] }
+            return Array(m.held.values)
+        }
+        for job in held { requeue(job, HTTPError(502, "\(id) has left")) }
+        startPumps()
+    }
+
+    /// Does this token open the work calls for that name? A name with a key of its own takes nothing else.
+    func admits(token: String?, name: String?) -> Bool {
+        guard let token, let name = name.map(Self.clean), !name.isEmpty else { return false }
+        return lock.withLock { keys[name].map { $0 == token } ?? (token == joinToken) }
+    }
+
+    static func clean(_ name: String) -> String { String(name.filter { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }.prefix(40)) }
 
     /// Add or re-weight a remote after checking it serves the same vector space.
     public func add(url raw: String, weight: Double) async throws -> Info {
@@ -110,7 +179,7 @@ public final class WorkerPool {
             throw HTTPError(502, "\(url.absoluteString) did not answer /health: \(error.localizedDescription)")
         }
         let theirs = Self.findIdentity(in: try? JSONSerialization.jsonObject(with: data))
-        let ours = engine.assets.manifest.vector_space_identity
+        let ours = engine.identity
         guard theirs == ours else {
             throw HTTPError(409, "refused: \(url.absoluteString) serves \(theirs ?? "an unknown vector space"), this pool serves \(ours)")
         }
@@ -125,35 +194,57 @@ public final class WorkerPool {
         return info
     }
 
-    public func setLocalWeight(_ weight: Double) { lock.withLock { members[0].info.weight = max(0, weight) }; save() }
+    /// 0 pauses a worker: it ends what it holds and gets nothing new. More than 0 lets it go on; one that was cut off for wrong
+    /// answers gets a new chance by that.
+    public func setWeight(id: String, _ weight: Double) throws {
+        guard weight >= 0, weight.isFinite else { throw HTTPError(400, "weight must be 0 or more") }
+        try lock.withLock {
+            guard let m = members.first(where: { $0.info.id == id }) else { throw HTTPError(404, "no worker \(id)") }
+            if weight > 0, m.badResults > 0 { (m.badResults, m.info.lastError) = (0, nil) }
+            m.info.weight = weight
+        }
+        save()
+        startPumps()
+    }
 
+    /// Take a worker out of the pool. A volunteer stays out until this server starts again, or until it is asked in with `admit`.
     public func remove(id: String) throws {
         guard id != "local" else { throw HTTPError(400, "the local worker cannot be removed; set its weight to 0 instead") }
-        let removed = lock.withLock { () -> Bool in
-            let before = members.count
-            members.removeAll { $0.info.id == id }
-            return members.count < before
+        let held: [PullJob]? = lock.withLock {
+            guard let i = members.firstIndex(where: { $0.info.id == id }) else { return nil }
+            let m = members.remove(at: i)
+            if m.isPull { out.insert(String(id.dropFirst("pull:".count))) }
+            defer { m.held = [:] }
+            return Array(m.held.values)
         }
-        guard removed else { throw HTTPError(404, "no worker \(id)") }
+        guard let held else { throw HTTPError(404, "no worker \(id)") }
+        for job in held { requeue(job, HTTPError(502, "\(id) was taken out")) }
         save()
+        startPumps()
     }
 
     /// Ordered vectors for `texts`. `hop` (solo, or forwarded by another pool) stays local.
     public func embed(_ texts: [String], hop: Bool) async throws -> [[Float]] {
         let now = Date()
-        let active = lock.withLock { members.filter { $0.info.weight > 0 && (!$0.isPull || now.timeIntervalSince($0.lastSeen) < Self.pullAlive) } }
+        let (active, local) = lock.withLock { (members.filter { self.active($0, now) }, members[0]) }
         if hop || active.count <= 1 || texts.count < 2 {
-            let one = hop ? members[0] : (active.first ?? members[0])
-            return one.isPull ? try await enqueue(texts) : try await run(texts, on: one)
+            let one = hop ? local : (active.first ?? local)
+            if !one.isPull { return try await run(texts, on: one) }
         }
-        let size = max(1, Self.chunkSize)
+        // somebody may leave while chunks wait: look again now and then who can take them
+        let watch = Task { while !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000_000); self.startPumps() } }
+        defer { watch.cancel() }
+        // A call of the Neural Engine has room for a fixed number of tokens and costs the same however few are in it: texts of one length
+        // share a chunk. The longest go first, so that nobody waits for a long one at the end.
+        let size = max(1, Self.chunkSize), length = texts.map(\.utf8.count)
+        let order = texts.indices.sorted { length[$0] > length[$1] }
         var out = [[Float]](repeating: [], count: texts.count)
-        try await withThrowingTaskGroup(of: (Int, [[Float]]).self) { group in
-            for start in stride(from: 0, to: texts.count, by: size) {
-                let part = Array(texts[start..<min(start + size, texts.count)])
-                group.addTask { (start, try await self.enqueue(part)) }
+        try await withThrowingTaskGroup(of: (ArraySlice<Int>, [[Float]]).self) { group in
+            for start in stride(from: 0, to: order.count, by: size) {
+                let rows = order[start..<min(start + size, order.count)]
+                group.addTask { (rows, try await self.enqueue(rows.map { texts[$0] })) }
             }
-            for try await (start, vectors) in group { out.replaceSubrange(start..<start + vectors.count, with: vectors) }
+            for try await (rows, vectors) in group { for (row, vector) in zip(rows, vectors) { out[row] = vector } }
         }
         return out
     }
@@ -181,7 +272,8 @@ public final class WorkerPool {
         let start: [Member] = lock.withLock {
             guard !shared.isEmpty else { return [] }
             var list: [Member] = []
-            for m in members where !m.isPull && m.info.weight > 0 {
+            let here = localWorks(Date())
+            for m in members where !m.isPull && (m.info.url == nil ? here : m.info.weight > 0) {
                 let want = m.info.url == nil ? engine.workerCount + 1 : 2
                 let have = pumping[ObjectIdentifier(m)] ?? 0
                 if have < want {
@@ -202,7 +294,7 @@ public final class WorkerPool {
         let local = member.info.url == nil
         while true {
             let jobs: [PullJob] = lock.withLock {
-                guard member.info.weight > 0, !shared.isEmpty else {
+                guard local ? localWorks(Date()) : member.info.weight > 0, !shared.isEmpty else {
                     pumping[ObjectIdentifier(member)] = max(0, (pumping[ObjectIdentifier(member)] ?? 1) - 1)
                     return []
                 }
@@ -211,7 +303,7 @@ public final class WorkerPool {
                     let now = Date()
                     // guided self-scheduling: half of an even share per taker, so the share shrinks as
                     // the queue drains and nobody is left holding a long tail
-                    let remotes = members.filter { $0.info.weight > 0 && $0.info.url != nil && (!$0.isPull || now.timeIntervalSince($0.lastSeen) < Self.pullAlive) }.count
+                    let remotes = members.dropFirst().filter { active($0, now) }.count
                     n = min(Self.localTake, max(1, shared.count / (2 * (engine.workerCount + 1 + remotes))))
                 }
                 let taken = Array(shared.prefix(n))
@@ -258,7 +350,7 @@ public final class WorkerPool {
         request.timeoutInterval = 600
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: Self.hopHeader)
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": engine.assets.manifest.model_tag, "input": texts])
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": engine.model, "input": texts])
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -272,12 +364,13 @@ public final class WorkerPool {
     /// A volunteer asks for work (long poll, up to `wait` seconds). It is registered on its first claim,
     /// after its vector space is checked against this pool's.
     public func claim(worker name: String, identity: String, wait: TimeInterval = 20) async throws -> (id: String, texts: [String])? {
-        let ours = engine.assets.manifest.vector_space_identity
+        let ours = engine.identity
         guard identity == ours else { throw HTTPError(409, "refused: you serve \(identity), this pool serves \(ours)") }
-        let clean = name.filter { $0.isLetter || $0.isNumber || "-_.".contains($0) }.prefix(40)
+        let clean = Self.clean(name)
         guard !clean.isEmpty else { throw HTTPError(400, "worker name is required (letters, digits, - _ .)") }
         let id = "pull:" + clean
-        let member: Member = lock.withLock {
+        let member: Member = try lock.withLock {
+            if out.contains(clean) { throw HTTPError(403, "\(clean) was taken out of this pool") }
             if let m = members.first(where: { $0.info.id == id }) { m.lastSeen = Date(); return m }
             let m = Member(Info(id: id, url: id, weight: 50))
             m.lastSeen = Date()
@@ -288,6 +381,7 @@ public final class WorkerPool {
         let deadline = Date().addingTimeInterval(wait)
         while Date() < deadline {
             let job: PullJob? = lock.withLock {
+                guard members.contains(where: { $0 === member }) else { return nil }   // taken out, or its line ended, while it waited
                 member.lastSeen = Date()
                 guard member.info.weight > 0, !shared.isEmpty else { return nil }
                 let job = shared.removeFirst()
@@ -315,12 +409,12 @@ public final class WorkerPool {
         return nil
     }
 
-    /// A volunteer's answer. Shape and unit length are checked now; the spot check (the chunk's first
-    /// text embedded here must match, cosine >= 0.995) runs after the volunteer has its reply, so it
+    /// A volunteer's answer. Shape and unit length are checked now; the spot check (one text of the chunk
+    /// embedded here must match, cosine >= 0.995) runs after the volunteer has its reply, so it
     /// never waits on this Mac's busy ANE. Nobody sees the vectors before the spot check passes; a
     /// failed chunk goes back to the queue. Three bad answers and the volunteer gets no more work.
     public func deliver(worker name: String, id: String, vectors: [[Float]]) async throws {
-        let mid = "pull:" + name.filter { $0.isLetter || $0.isNumber || "-_.".contains($0) }.prefix(40)
+        let mid = "pull:" + Self.clean(name)
         let found: (Member, PullJob)? = lock.withLock {
             guard let m = members.first(where: { $0.info.id == mid }), let job = m.held.removeValue(forKey: id) else { return nil }
             m.lastSeen = Date()
@@ -328,25 +422,42 @@ public final class WorkerPool {
             return (m, job)
         }
         guard let (member, job) = found else { throw HTTPError(410, "no part \(id) for \(mid) (already timed out?)") }
-        let dim = engine.assets.manifest.output_dim ?? engine.assets.manifest.hidden
+        let dim = engine.dimensions
         if vectors.count != job.texts.count || vectors.contains(where: { $0.count != dim }) {
             throw reject(member, job, "wrong shape")
         }
         if vectors.contains(where: { v in let n = v.reduce(0) { $0 + $1 * $1 }; return !n.isFinite || abs(n - 1) > 0.01 }) {
             throw reject(member, job, "not unit vectors")
         }
-        Task {
-            var problem: String?
-            if let mine = try? await engine.embed([job.texts[0]]).first {
-                let cos = zip(mine, vectors[0]).reduce(0) { $0 + $1.0 * $1.1 }
-                if cos < 0.995 { problem = String(format: "spot check failed (cosine %.4f)", cos) }
+        let first = lock.withLock { () -> Bool in
+            unchecked.append((member, job, vectors, Int.random(in: job.texts.indices)))
+            defer { checking = true }
+            return !checking
+        }
+        if first { Task { await check() } }
+    }
+
+    /// The spot checks, all that wait at once: one text costs a whole call of this Mac's ANE, twenty cost hardly more.
+    private var unchecked: [(member: Member, job: PullJob, vectors: [[Float]], row: Int)] = []
+    private var checking = false
+    private func check() async {
+        while true {
+            let some = lock.withLock { () -> [(member: Member, job: PullJob, vectors: [[Float]], row: Int)] in
+                defer { unchecked = [] }
+                checking = !unchecked.isEmpty
+                return unchecked
             }
-            if let problem { _ = self.reject(member, job, problem); return }
-            self.lock.withLock {
-                member.info.texts += job.texts.count; member.info.requests += 1; member.info.lastError = nil
-                member.window.append((Date(), job.texts.count))
+            if some.isEmpty { return }
+            let mine = try? await engine.embed(some.map { $0.job.texts[$0.row] })
+            for (i, c) in some.enumerated() {
+                let cos = mine.map { zip($0[i], c.vectors[c.row]).reduce(0) { $0 + $1.0 * $1.1 } } ?? 1
+                if cos < 0.995 { _ = reject(c.member, c.job, String(format: "spot check failed (cosine %.4f)", cos)); continue }
+                lock.withLock {
+                    c.member.info.texts += c.job.texts.count; c.member.info.requests += 1; c.member.info.lastError = nil
+                    c.member.window.append((Date(), c.job.texts.count))
+                }
+                c.job.continuation.resume(returning: c.vectors)
             }
-            job.continuation.resume(returning: vectors)
         }
     }
 

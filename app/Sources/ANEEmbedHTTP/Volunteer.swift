@@ -42,7 +42,7 @@ public final class Volunteer {
 
     private func loop(slot: Int, log: @escaping (String) -> Void) async {
         var backoff: UInt64 = 1
-        let identity = engine.assets.manifest.vector_space_identity
+        let identity = engine.identity
         while !stopped {
             do {
                 let (status, job) = try await post("api/work/claim", ["token": token, "worker": name, "identity": identity, "wait": 20])
