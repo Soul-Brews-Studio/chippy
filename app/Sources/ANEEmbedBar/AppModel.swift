@@ -35,7 +35,7 @@ final class AppModel: ObservableObject {
     @Published var showSettings = false
     @Published var copied: String?
     /// How high the panel may be on this screen.
-    var room: CGFloat { (NSScreen.screens.first?.visibleFrame.height ?? 900) - 14 }
+    var room: CGFloat { (NSScreen.main?.visibleFrame.height ?? 900) - 14 }      // the screen with the open panel, not the first one
     /// This Mac's name, as in Sharing: "mini" of mini.local.
     let name = SCDynamicStoreCopyLocalHostName(nil).map { $0 as String } ?? "this Mac"
     private let helpers = Helpers()
@@ -129,9 +129,15 @@ final class AppModel: ObservableObject {
 
     func start() {
         guard phase == .stopped || { if case .failed = phase { return true } else { return false } }() else { return }
+        // this app opens at login and starts by itself: a number that is no port must not end it, or nobody could correct it any more
+        guard let port = UInt16(exactly: port), port > 0 else {
+            phase = .failed("\(self.port) is no port. Choose a number from 1 to 65535 in Settings")
+            Task { await refresh() }
+            return
+        }
         phase = .loading
         Task { await refresh() }
-        let (host, port, workers) = (host, UInt16(port), workers)
+        let (host, workers, asked) = (host, workers, wanted)
         Task {
             do {
                 let engine: Engine
@@ -173,14 +179,16 @@ final class AppModel: ObservableObject {
                 self.engine = engine
                 self.server = server
                 self.phase = .serving("http://\(host):\(port)")
-                self.running = self.wanted
+                self.running = asked        // somebody may have changed the settings meanwhile
                 self.door = try? await server.openDoor()
                 self.openLines()
                 await self.refresh()
                 self.activity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Serving embeddings on the ANE")
             } catch {
-                let why = String(describing: error)
+                var why = String(describing: error)
+                if case EmbedError.assets(let s) = error { why = s }
+                if why.hasSuffix("is used by another program") { why += ". Quit that one, or choose another port in Settings" }
                 self.phase = .failed(why.prefix(1).uppercased() + why.dropFirst())
                 await self.refresh()
             }
@@ -231,7 +239,13 @@ final class AppModel: ObservableObject {
 
     /// The one button of a row.
     func press(_ mac: Mac) {
-        guard let pool = server?.pool else { return start() }        // asleep: any of them wakes Chippy up
+        guard let pool = server?.pool else {
+            // asleep: any of them wakes Chippy up, and a helper comes along. Waking up: the button says only who shall come
+            if mac.kind == .helper { helpers.set(mac.name, on: mac.state == .paused) }
+            start()
+            Task { await refresh() }
+            return
+        }
         switch (mac.kind, mac.state) {
         case (.helper, .working), (.helper, .ready), (.helper, .joining): helpers.set(mac.name, on: false)
         case (.helper, _): helpers.end(mac.name); helpers.set(mac.name, on: true); try? pool.setWeight(id: mac.id, 100); openLines()
@@ -268,7 +282,8 @@ final class AppModel: ObservableObject {
         }
         guard let target = Helper.target(words) else { message = "That is not a name for ssh. It looks like mini, or me@mini."; return }
         guard ![name.lowercased(), "localhost", "127.0.0.1"].contains(Helper.name(of: target)) else { message = "This Mac is in already."; return }
-        helpers.add(ssh: target)
+        let helper = helpers.add(ssh: target, name: nearby.first { $0.ssh == target }?.name)
+        if macs.first(where: { $0.name == helper.name })?.helps != true { helpers.end(helper.name) }       // one that failed is called again
         asking = false
         openLines()
         Task { await refresh() }
@@ -276,16 +291,22 @@ final class AppModel: ObservableObject {
 
     private func refresh() async {
         if let engine { stats = engine.stats.snapshot(window: 2) }
+        if let more = v2Engine?.stats.snapshot(window: 2), more.requests > 0 {
+            stats.textsPerSecond += more.textsPerSecond
+            stats.lastRequests = (stats.lastRequests + more.lastRequests.map { r in var r = r; r.id = -r.id; return r }).sorted { $0.at > $1.at }
+        }
+        server?.pool.askRemotes()
         let pool = server?.pool.list(window: 4) ?? []
-        var all = Mac.list(name: name, rate: server == nil ? 0 : stats.textsPerSecond, pool: pool.isEmpty ? [asleep] : pool, helpers: helpers.list)
+        var all = Mac.list(name: name, rate: server == nil ? 0 : stats.textsPerSecond, pool: pool.isEmpty ? [asleep] : pool, helpers: helpers.list, waking: phase == .loading)
         switch phase {
         case .loading: all[0].state = .joining("waking up", nil)
         case .failed(let why): all[0].state = .failed(why)
         default: break
         }
+        for i in all.indices { all[i].texts = done.count(all[i].id, all[i].texts) }
         if all != macs { macs = all }
         rate = macs.reduce(0) { $0 + $1.rate }
-        texts = max(texts, macs.reduce(0) { $0 + $1.texts })
+        texts = done.all
         history = Array((history + [rate]).suffix(60))
         peak = max(peak, rate)
         (cpuPercent, memoryMB) = sampler.sample()
@@ -295,6 +316,8 @@ final class AppModel: ObservableObject {
         aneWatts = system.aneWatts
         updatePopup()
     }
+
+    private var done = Done()
 
     /// Without a server this Mac is in the list all the same, paused.
     private var asleep: WorkerPool.Info { .init(id: "local", url: nil, weight: 0) }

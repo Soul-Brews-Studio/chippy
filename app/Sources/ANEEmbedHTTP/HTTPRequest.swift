@@ -20,7 +20,7 @@ struct HTTPRequest {
             let pair = line.split(separator: ":", maxSplits: 1)
             if pair.count == 2 { headers[pair[0].lowercased()] = pair[1].trimmingCharacters(in: .whitespaces) }
         }
-        let length = Int(headers["content-length"] ?? "0") ?? 0
+        let length = max(0, Int(headers["content-length"] ?? "") ?? 0)
         let bodyStart = end.upperBound
         guard buffer.count - (bodyStart - buffer.startIndex) >= length else { return nil }
         method = String(parts[0])
@@ -36,5 +36,11 @@ struct HTTPRequest {
         self.query = query
         self.headers = headers
         body = buffer.subdata(in: bodyStart..<(bodyStart + length))
+    }
+
+    /// A browser made it for a web page: it says so itself (Origin), or the page has a name of its own that leads to this Mac.
+    var isFromAPage: Bool {
+        let host = (headers["host"] ?? "localhost").replacing(#/:\d+$/#, with: "").lowercased()
+        return headers["origin"] != nil || !["127.0.0.1", "localhost", "[::1]"].contains(host)
     }
 }

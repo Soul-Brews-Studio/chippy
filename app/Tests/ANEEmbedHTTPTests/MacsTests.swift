@@ -30,12 +30,53 @@ final class MacsTests: XCTestCase {
         XCTAssertEqual([4, 40, 204].map { list([info("local")], [("tide", .preparing)], after: $0).last?.word }, ["getting ready", "getting ready, 40 s", "getting ready, 3 min 24 s"])
     }
 
+    /// While this Mac gets ready, nobody is called yet: a paused one stays paused, the others wait.
+    func testWhileThisMacWakesUp() {
+        var off = Helper(name: "tide", ssh: "tide"); off.on = false
+        let all: [(helper: Helper, state: HelperState, since: Date)] = [(Helper(name: "lagoon", ssh: "lagoon"), .off, Date()), (off, .off, Date())]
+        XCTAssertEqual(Mac.list(name: "reef", rate: 0, pool: [info("local")], helpers: all, waking: true).map(\.word), ["ready", "waits for reef", "paused"])
+        XCTAssertEqual(Mac.list(name: "reef", rate: 0, pool: [info("local")], helpers: all).map(\.word), ["ready", "paused", "paused"])
+    }
+
     func testWhoIsNotThere() {
         XCTAssertEqual(list([info("local", weight: 0)])[0].state, .paused)
-        XCTAssertEqual(list([info("local", weight: 0)], rate: 80)[0].state, .working)        // it fills in when nobody else is there
         XCTAssertEqual(list([info("pull:tide", silent: 200)])[0].state, .away("it has not asked for work for 3 min"))
         XCTAssertEqual(list([info("pull:tide", weight: 0, silent: 0, error: "wrong vectors")])[0].state, .failed("wrong vectors"))
         XCTAssertEqual(list([info("http://harbor:1", url: "http://harbor:1", error: "timed out")])[0].state, .away("timed out"))
+    }
+
+    /// Paused by a person: it says so, and can be let go on, whatever else it does.
+    func testThisMacPaused() {
+        let checks = list([info("local", weight: 0), info("pull:tide", rate: 99, silent: 0)], [("tide", .helping)], rate: 3)      // one text of every part is checked here
+        XCTAssertEqual(checks.map(\.word), ["paused", "working"])
+        XCTAssertEqual(checks[0].rate, 0)
+        let fillsIn = list([info("local", weight: 0, rate: 80, inFlight: 1)], rate: 80)[0]
+        XCTAssertEqual(fillsIn.word, "paused"); XCTAssertEqual(fillsIn.rate, 80)
+    }
+
+    /// An error that has passed does not stick, and who was cut off for wrong answers does not come back by itself.
+    func testWhatThePoolKnowsBetter() {
+        func tide(_ i: WorkerPool.Info) -> Mac { list([info("local"), i], [("tide", .away("this worker sent 3 bad answers"))])[1] }
+        XCTAssertEqual(tide(info("pull:tide", silent: 3, error: "did not answer in 60 s")).word, "ready")
+        XCTAssertEqual(tide(info("pull:tide", weight: 0, silent: 40, error: "spot check failed")).state, .failed("spot check failed"))
+        XCTAssertEqual(tide(info("pull:tide", silent: 40)).state, .away("this worker sent 3 bad answers"))
+        XCTAssertEqual(list([info("local")], [("tide", .away("the line ended"))])[1].state, .away("the line ended"))
+    }
+
+    func testTheCommandToType() {
+        let mac = list([info("local")], [("tide", .failed(LineError.of(code: 255, "me@tide: Permission denied (publickey).", ssh: "me@tide").text))])[1]
+        XCTAssertEqual(mac.command, "ssh-copy-id me@tide")
+        XCTAssertEqual(Mac.sentence([mac]).1, "tide needs you: it knows no key of this Mac.")
+        XCTAssertNil(list([info("local")], [("tide", .failed("its disk is full"))])[1].command)
+    }
+
+    /// The pool forgets a Mac that leaves. What it has done stays done.
+    func testDone() {
+        var d = Done()
+        XCTAssertEqual([10, 25, 0, 0, 7].map { d.count("tide", $0) }, [10, 25, 25, 25, 32])
+        XCTAssertEqual(d.count("reef", 5), 5)
+        XCTAssertEqual(d.count("tide", 9), 34)
+        XCTAssertEqual(d.all, 39)
     }
 
     func testTheSentence() {
@@ -47,6 +88,7 @@ final class MacsTests: XCTestCase {
         XCTAssertEqual(say([info("local")], [("tide", .copying(0.5))]), "Ready. tide is joining: sending the model 50%…")
         XCTAssertEqual(say([info("local")], [("tide", .away("x"))]), "Ready. tide is away and comes back by itself.")
         XCTAssertEqual(say([info("local")], [("tide", .failed("it does not answer"))]), "Ready. tide needs you: it does not answer.")
+        XCTAssertEqual(say([info("local"), info("pull:lagoon", silent: 200)]), "Ready. lagoon is away. It comes back when its join command runs again.")
         XCTAssertEqual(say([info("local", weight: 0)]), "Paused. Who needs vectors gets them all the same: reef helps out.")
     }
 
@@ -83,5 +125,8 @@ final class MacsTests: XCTestCase {
         let h = Helpers(file: file)
         XCTAssertEqual(["me@mini.a", "you@mini.b", "me@mini.c", "me@mini.a"].map { h.add(ssh: $0).name }, ["mini", "mini-2", "mini-3", "mini"])
         XCTAssertEqual(h.list.count, 3)
+        XCTAssertEqual(h.add(ssh: "you@Mini.a").name, "mini")              // the same Mac, and somebody else signs in there
+        XCTAssertEqual(h.list.map(\.helper.ssh), ["you@Mini.a", "you@mini.b", "me@mini.c"])
+        XCTAssertEqual(h.add(ssh: "sea-tide", name: "tide").name, "tide")  // known by another name than ssh calls it
     }
 }
